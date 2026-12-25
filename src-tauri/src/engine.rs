@@ -584,6 +584,27 @@ fn start_indexed_run_inner(
         tasks[task_index].placements.push(placement.clone());
     }
     tasks.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
+    let needs_exiftool = tasks.iter().any(|task| {
+        requires_exiftool_metadata(&task.item)
+            || task
+                .placements
+                .iter()
+                .any(|placement| placement.live_action.is_some())
+    });
+    let mut regular_tasks = Vec::new();
+    let mut tgz_tasks_by_archive = HashMap::<String, Vec<ProcessingTask>>::new();
+    for task in tasks {
+        if is_tgz_archive(&task.archive_path) {
+            tgz_tasks_by_archive
+                .entry(task.archive_path.clone())
+                .or_default()
+                .push(task);
+        } else {
+            regular_tasks.push(task);
+        }
+    }
+    let mut tgz_groups = tgz_tasks_by_archive.into_iter().collect::<Vec<_>>();
+    tgz_groups.sort_by(|left, right| left.0.cmp(&right.0));
     let mut archive_remaining = HashMap::<String, usize>::new();
     let mut archive_success = HashMap::<String, bool>::new();
     for (placement_index, placement) in placements.iter().enumerate() {
@@ -656,13 +677,6 @@ fn start_indexed_run_inner(
         return Ok(summary);
     }
 
-    let needs_exiftool = tasks.iter().any(|task| {
-        requires_exiftool_metadata(&task.item)
-            || task
-                .placements
-                .iter()
-                .any(|placement| placement.live_action.is_some())
-    });
     let cpu_count = thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
@@ -675,7 +689,7 @@ fn start_indexed_run_inner(
     let shared_locators = Arc::new(input_locators);
     let (task_sender, task_receiver) = mpsc::sync_channel::<ProcessingTask>(worker_count * 2);
     let task_receiver = Arc::new(Mutex::new(task_receiver));
-    let (result_sender, result_receiver) = mpsc::channel::<PlacementCompletion>();
+    let (result_sender, result_receiver) = mpsc::channel::<WorkerMessage>();
     let mut workers = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
         let receiver = task_receiver.clone();
@@ -694,10 +708,28 @@ fn start_indexed_run_inner(
             )
         }));
     }
+    let tgz_sender = result_sender.clone();
+    let tgz_settings = settings.clone();
+    let tgz_locators = shared_locators.clone();
+    let tgz_executable = exiftool_path.to_path_buf();
+    let tgz_feeder = thread::spawn(move || {
+        for (archive_path, tasks) in tgz_groups {
+            process_tgz_archive(
+                archive_path,
+                tasks,
+                tgz_sender.clone(),
+                tgz_settings.clone(),
+                tgz_locators.clone(),
+                &tgz_executable,
+                needs_exiftool,
+            )?;
+        }
+        Ok::<(), String>(())
+    });
     drop(result_sender);
     let started = Instant::now();
     let task_feeder = thread::spawn(move || {
-        for task in tasks {
+        for task in regular_tasks {
             task_sender
                 .send(task)
                 .map_err(|error| format!("queue processing work: {error}"))?;
@@ -718,9 +750,39 @@ fn start_indexed_run_inner(
                 .map(Path::to_path_buf)
         });
     let mut last_space_check = Instant::now() - Duration::from_secs(10);
+    let mut in_flight_bytes = HashMap::<String, u64>::new();
     loop {
         let completion = match result_receiver.recv_timeout(Duration::from_millis(250)) {
-            Ok(completion) => Some(completion),
+            Ok(WorkerMessage::Completed(completion)) => {
+                in_flight_bytes.remove(&completion.item.source);
+                Some(completion)
+            }
+            Ok(WorkerMessage::Progress {
+                source,
+                file,
+                bytes_read,
+            }) => {
+                current_file = Some(file.clone());
+                in_flight_bytes.insert(source, bytes_read);
+                if last_emit.elapsed() >= Duration::from_millis(500) {
+                    let active_bytes = in_flight_bytes
+                        .values()
+                        .copied()
+                        .fold(0_u64, u64::saturating_add);
+                    emit_indexed_progress(
+                        &mut emit_progress,
+                        &summary,
+                        current_file.as_deref(),
+                        completed,
+                        summary.planned,
+                        completed_bytes.saturating_add(active_bytes),
+                        total_bytes,
+                        started.elapsed(),
+                    )?;
+                    last_emit = Instant::now();
+                }
+                None
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
@@ -936,6 +998,10 @@ fn start_indexed_run_inner(
         Ok(result) => result,
         Err(_) => Err("the processing task feeder stopped unexpectedly".to_string()),
     };
+    let tgz_feeder_result = match tgz_feeder.join() {
+        Ok(result) => result,
+        Err(_) => Err("the TGZ extraction worker stopped unexpectedly".to_string()),
+    };
     let mut worker_error = None;
     let mut worker_panicked = false;
     for worker in workers {
@@ -954,6 +1020,7 @@ fn start_indexed_run_inner(
         return Err("a processing worker stopped unexpectedly".to_string());
     }
     feeder_result?;
+    tgz_feeder_result?;
 
     if let Some(error) = run_error {
         return Err(error);
@@ -1053,11 +1120,20 @@ struct PlacementCompletion {
     deferred_temp: Option<tempfile::TempPath>,
 }
 
+enum WorkerMessage {
+    Progress {
+        source: String,
+        file: String,
+        bytes_read: u64,
+    },
+    Completed(PlacementCompletion),
+}
+
 const PAUSED_WRITE_MARKER: &str = "Takeback paused before output could be finalized.";
 
 fn process_worker(
     receiver: Arc<Mutex<mpsc::Receiver<ProcessingTask>>>,
-    sender: mpsc::Sender<PlacementCompletion>,
+    sender: mpsc::Sender<WorkerMessage>,
     settings: PlannerSettings,
     input_locators: Arc<HashMap<String, InputLocator>>,
     exiftool_path: &Path,
@@ -1087,95 +1163,275 @@ fn process_worker(
             )?;
             return Ok(());
         };
+        process_task(
+            task,
+            None,
+            true,
+            &sender,
+            &settings,
+            &input_locators,
+            &mut exiftool,
+            &mut zip_archives,
+            &mut pending_metadata,
+            &mut processed_outputs,
+        )?;
+    }
+}
+
+fn process_task(
+    task: ProcessingTask,
+    mut streamed_entry: Option<&mut dyn Read>,
+    clear_processed_outputs: bool,
+    sender: &mpsc::Sender<WorkerMessage>,
+    settings: &PlannerSettings,
+    input_locators: &HashMap<String, InputLocator>,
+    exiftool: &mut Option<ExifTool>,
+    zip_archives: &mut WorkerZipCache,
+    pending_metadata: &mut Vec<PlacementCompletion>,
+    processed_outputs: &mut HashMap<String, PathBuf>,
+) -> Result<(), String> {
+    if clear_processed_outputs {
         processed_outputs.clear();
-        for (placement_index, placement) in task.placements.iter().cloned().enumerate() {
-            if placement_index > 0 && !pending_metadata.is_empty() {
+    }
+    let streamed_placement = task
+        .placements
+        .iter()
+        .position(|placement| !Path::new(&placement.dest).exists());
+    for (placement_index, placement) in task.placements.iter().cloned().enumerate() {
+        if placement_index > 0 && !pending_metadata.is_empty() {
+            flush_metadata_batch(
+                exiftool,
+                sender,
+                pending_metadata,
+                processed_outputs,
+                zip_archives,
+                input_locators,
+            )?;
+        }
+        let mut deferred_metadata = None;
+        let mut deferred_temp = None;
+        let mut source_reader = if streamed_placement == Some(placement_index) {
+            streamed_entry.take()
+        } else {
+            None
+        };
+        let is_streamed_entry = source_reader.is_some();
+        let result = loop {
+            if run_control()
+                .lock()
+                .map_err(|error| format!("run control is unavailable: {error}"))?
+                .is_cancelled()
+            {
+                break Err("Processing was cancelled.".to_string());
+            }
+            let result = write_placement_with_sources(
+                settings,
+                &placement,
+                task.item.metadata.as_ref(),
+                task.item.tz.as_deref(),
+                exiftool,
+                zip_archives,
+                processed_outputs,
+                input_locators,
+                task.item.embedded_motion_video,
+                true,
+                &mut deferred_metadata,
+                &mut deferred_temp,
+                source_reader.take(),
+            );
+            match result {
+                Err(error) if error.contains(PAUSED_WRITE_MARKER) && !is_streamed_entry => {
+                    deferred_metadata = None;
+                    deferred_temp = None;
+                    if let Err(error) = wait_for_run_resume() {
+                        break Err(error);
+                    }
+                }
+                result => break result,
+            }
+        };
+        let metadata_request = if result.is_ok() {
+            deferred_metadata
+        } else {
+            None
+        };
+        let deferred_temp = if metadata_request.is_some() {
+            deferred_temp
+        } else {
+            None
+        };
+        let completion = PlacementCompletion {
+            item: task.item.clone(),
+            archive_path: task.archive_path.clone(),
+            placement,
+            result,
+            metadata_request,
+            deferred_temp,
+        };
+        if completion.metadata_request.is_some() {
+            pending_metadata.push(completion);
+            if pending_metadata.len() >= crate::metadata::EXIFTOOL_BATCH_SIZE {
                 flush_metadata_batch(
-                    &mut exiftool,
-                    &sender,
-                    &mut pending_metadata,
-                    &mut processed_outputs,
-                    &mut zip_archives,
-                    &input_locators,
+                    exiftool,
+                    sender,
+                    pending_metadata,
+                    processed_outputs,
+                    zip_archives,
+                    input_locators,
                 )?;
             }
-            let mut deferred_metadata = None;
-            let mut deferred_temp = None;
-            let result = loop {
-                if run_control()
-                    .lock()
-                    .map_err(|error| format!("run control is unavailable: {error}"))?
-                    .is_cancelled()
-                {
-                    break Err("Processing was cancelled.".to_string());
-                }
-                let result = write_placement_with_sources(
-                    &settings,
-                    &placement,
-                    task.item.metadata.as_ref(),
-                    task.item.tz.as_deref(),
-                    &mut exiftool,
-                    &mut zip_archives,
-                    &mut processed_outputs,
-                    &input_locators,
-                    task.item.embedded_motion_video,
-                    true,
-                    &mut deferred_metadata,
-                    &mut deferred_temp,
-                );
-                match result {
-                    Err(error) if error.contains(PAUSED_WRITE_MARKER) => {
-                        deferred_metadata = None;
-                        deferred_temp = None;
-                        if let Err(error) = wait_for_run_resume() {
-                            break Err(error);
-                        }
-                    }
-                    result => break result,
-                }
-            };
-            let metadata_request = if result.is_ok() {
-                deferred_metadata
-            } else {
-                None
-            };
-            let deferred_temp = if metadata_request.is_some() {
-                deferred_temp
-            } else {
-                None
-            };
-            let completion = PlacementCompletion {
-                item: task.item.clone(),
-                archive_path: task.archive_path.clone(),
-                placement,
-                result,
-                metadata_request,
-                deferred_temp,
-            };
-            if completion.metadata_request.is_some() {
-                pending_metadata.push(completion);
-                if pending_metadata.len() >= crate::metadata::EXIFTOOL_BATCH_SIZE {
-                    flush_metadata_batch(
-                        &mut exiftool,
-                        &sender,
-                        &mut pending_metadata,
-                        &mut processed_outputs,
-                        &mut zip_archives,
-                        &input_locators,
-                    )?;
-                }
-            } else {
-                sender
-                    .send(completion)
-                    .map_err(|error| format!("return processing result: {error}"))?;
-            }
+        } else {
+            sender
+                .send(WorkerMessage::Completed(completion))
+                .map_err(|error| format!("return processing result: {error}"))?;
         }
     }
+    Ok(())
+}
+
+fn process_tgz_archive(
+    archive_path: String,
+    tasks: Vec<ProcessingTask>,
+    sender: mpsc::Sender<WorkerMessage>,
+    settings: PlannerSettings,
+    input_locators: Arc<HashMap<String, InputLocator>>,
+    exiftool_path: &Path,
+    needs_exiftool: bool,
+) -> Result<(), String> {
+    let source = tasks
+        .first()
+        .and_then(|task| input_locators.get(&task.item.source))
+        .map(|locator| locator.source.clone());
+    let Some(source) = source else {
+        return send_task_failures(
+            tasks,
+            &sender,
+            "The indexed TGZ source is unavailable.".to_string(),
+        );
+    };
+    if tasks
+        .iter()
+        .any(|task| !input_locators.contains_key(&task.item.source))
+    {
+        return send_task_failures(
+            tasks,
+            &sender,
+            "The indexed TGZ entry is unavailable.".to_string(),
+        );
+    }
+    let mut tasks_by_entry = HashMap::with_capacity(tasks.len());
+    for task in tasks {
+        let locator = input_locators
+            .get(&task.item.source)
+            .ok_or_else(|| "The indexed TGZ entry is unavailable.".to_string())?;
+        tasks_by_entry.insert(locator.entry_path.clone(), task);
+    }
+    let mut exiftool = if needs_exiftool {
+        match ExifTool::new(exiftool_path) {
+            Ok(exiftool) => Some(exiftool),
+            Err(error) => {
+                return send_task_failures(tasks_by_entry.into_values().collect(), &sender, error)
+            }
+        }
+    } else {
+        None
+    };
+    let mut zip_archives = WorkerZipCache::new();
+    let mut pending_metadata = Vec::<PlacementCompletion>::new();
+    let mut processed_outputs = HashMap::new();
+    eprintln!("Takeback: streaming TGZ archive {archive_path}.");
+    let visit_result = source.visit_entries(
+        &mut |entry, reader| {
+            if run_control()
+                .lock()
+                .map_err(|error| format!("run control is unavailable: {error}"))?
+                .is_cancelled()
+            {
+                return Err("Processing was cancelled.".to_string());
+            }
+            let Some(task) = tasks_by_entry.remove(&entry.entry_path) else {
+                return Ok(());
+            };
+            sender
+                .send(WorkerMessage::Progress {
+                    source: task.item.source.clone(),
+                    file: task.item.filename.clone(),
+                    bytes_read: 0,
+                })
+                .map_err(|error| format!("start TGZ file progress: {error}"))?;
+            let failed_task = task.clone();
+            let mut reader = ProgressReader::new(
+                reader,
+                task.item.source.clone(),
+                task.item.filename.clone(),
+                sender.clone(),
+            );
+            if let Err(error) = process_task(
+                task,
+                Some(&mut reader),
+                false,
+                &sender,
+                &settings,
+                &input_locators,
+                &mut exiftool,
+                &mut zip_archives,
+                &mut pending_metadata,
+                &mut processed_outputs,
+            ) {
+                send_task_failures(vec![failed_task], &sender, error.clone())?;
+                return Err(error);
+            }
+            Ok(())
+        },
+        None,
+        &mut |entry_path, error| Err(format!("invalid TGZ entry path {entry_path}: {error}")),
+    );
+    let flush_result = flush_metadata_batch(
+        &mut exiftool,
+        &sender,
+        &mut pending_metadata,
+        &mut processed_outputs,
+        &mut zip_archives,
+        &input_locators,
+    );
+    let archive_error = visit_result.err().or_else(|| flush_result.err());
+    if let Some(error) = archive_error {
+        send_task_failures(tasks_by_entry.into_values().collect(), &sender, error)?;
+    } else if !tasks_by_entry.is_empty() {
+        send_task_failures(
+            tasks_by_entry.into_values().collect(),
+            &sender,
+            "An indexed entry was not present in the TGZ archive.".to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+fn send_task_failures(
+    tasks: Vec<ProcessingTask>,
+    sender: &mpsc::Sender<WorkerMessage>,
+    error: String,
+) -> Result<(), String> {
+    for task in tasks {
+        for placement in task.placements {
+            sender
+                .send(WorkerMessage::Completed(PlacementCompletion {
+                    item: task.item.clone(),
+                    archive_path: task.archive_path.clone(),
+                    placement,
+                    result: Err(error.clone()),
+                    metadata_request: None,
+                    deferred_temp: None,
+                }))
+                .map_err(|send_error| format!("return TGZ processing error: {send_error}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn flush_metadata_batch(
     exiftool: &mut Option<ExifTool>,
-    sender: &mpsc::Sender<PlacementCompletion>,
+    sender: &mpsc::Sender<WorkerMessage>,
     pending: &mut Vec<PlacementCompletion>,
     processed_outputs: &mut HashMap<String, PathBuf>,
     zip_archives: &mut WorkerZipCache,
@@ -1190,9 +1446,11 @@ fn flush_metadata_batch(
                 completion.result = Err(error.clone());
                 completion.metadata_request = None;
                 completion.deferred_temp = None;
-                sender.send(completion).map_err(|send_error| {
-                    format!("return cancelled metadata result: {send_error}")
-                })?;
+                sender
+                    .send(WorkerMessage::Completed(completion))
+                    .map_err(|send_error| {
+                        format!("return cancelled metadata result: {send_error}")
+                    })?;
             }
             return Ok(());
         }
@@ -1232,7 +1490,16 @@ fn flush_metadata_batch(
                 .as_ref()
                 .ok_or_else(|| "metadata batch is missing its temporary output".to_string())?;
             let temp_path: &Path = temp.as_ref();
-            if let Err(error) = copy_source_into_temp(
+            let source_is_tgz = input_locators
+                .get(&completion.item.source)
+                .is_some_and(|locator| is_tgz_archive(&locator.archive_path));
+            if source_is_tgz {
+                completion.result = Err(format!(
+                    "metadata write failed for {}; output was not finalized to avoid re-reading its TGZ archive: {}",
+                    completion.placement.dest,
+                    metadata_errors.join("; ")
+                ));
+            } else if let Err(error) = copy_source_into_temp(
                 &completion.item.source,
                 temp_path,
                 input_locators,
@@ -1300,7 +1567,7 @@ fn flush_metadata_batch(
         completion.metadata_request = None;
         completion.deferred_temp = None;
         sender
-            .send(completion)
+            .send(WorkerMessage::Completed(completion))
             .map_err(|error| format!("return metadata batch results: {error}"))?;
     }
     Ok(())
@@ -1471,6 +1738,7 @@ fn write_placement(
         false,
         &mut None,
         &mut None,
+        None,
     )
 }
 
@@ -1487,10 +1755,12 @@ fn write_placement_with_sources(
     batch_metadata: bool,
     deferred_metadata: &mut Option<MetadataWriteRequest>,
     deferred_temp: &mut Option<tempfile::TempPath>,
+    streamed_entry: Option<&mut dyn Read>,
 ) -> Result<PlacementResult, String> {
     let src = Path::new(&placement.src);
     let dest = Path::new(&placement.dest);
     let mut result = PlacementResult::default();
+    let streaming_archive_entry = streamed_entry.is_some();
 
     let indexed_source = input_locators.contains_key(&placement.src);
     if !indexed_source && !src.exists() {
@@ -1526,29 +1796,44 @@ fn write_placement_with_sources(
     let tmp = temp_path_for(dest)?;
     let tmp_path: &Path = tmp.as_ref();
     let metadata_output = metadata.is_some();
-    let linked_output = if metadata_output && placement.kind == crate::planner::PlacementKind::Link
-    {
-        processed_outputs.get(&placement.src)
-    } else {
-        None
-    };
-
-    if let Some(previous_output) = linked_output {
+    if let Some(previous_output) = processed_outputs.get(&placement.src) {
         fs::remove_file(tmp_path)
             .map_err(|error| format!("prepare temporary link {}: {error}", tmp_path.display()))?;
-        if let Err(error) = fs::hard_link(previous_output, tmp_path) {
-            fs::copy(previous_output, tmp_path).map_err(|copy_error| {
+        if placement.kind == crate::planner::PlacementKind::Link {
+            if let Err(error) = fs::hard_link(previous_output, tmp_path) {
+                fs::copy(previous_output, tmp_path).map_err(|copy_error| {
+                    format!(
+                        "link processed output {} -> {} failed: {error}; fallback copy failed: {copy_error}",
+                        previous_output.display(),
+                        tmp_path.display()
+                    )
+                })?;
+                result.warnings.push(format!(
+                    "Could not hard-link processed output {}; copied it instead.",
+                    previous_output.display()
+                ));
+            }
+        } else {
+            fs::copy(previous_output, tmp_path).map_err(|error| {
                 format!(
-                    "link processed output {} -> {} failed: {error}; fallback copy failed: {copy_error}",
+                    "copy processed output {} -> {}: {error}",
                     previous_output.display(),
                     tmp_path.display()
                 )
             })?;
-            result.warnings.push(format!(
-                "Could not hard-link processed output {}; copied it instead.",
-                previous_output.display()
-            ));
         }
+    } else if let Some(reader) = streamed_entry {
+        let output = fs::File::create(tmp_path)
+            .map_err(|error| format!("create temporary output {}: {error}", tmp_path.display()))?;
+        let mut output = CancelWriter {
+            file: output,
+            wait_while_paused: true,
+        };
+        io::copy(reader, &mut output)
+            .map_err(|error| format!("stream archive entry for {}: {error}", placement.src))?;
+        output
+            .flush()
+            .map_err(|error| format!("flush temporary output {}: {error}", tmp_path.display()))?;
     } else if placement.kind == crate::planner::PlacementKind::Link
         && !metadata_output
         && !indexed_source
@@ -1577,7 +1862,7 @@ fn write_placement_with_sources(
         }
     }
 
-    if metadata_output && linked_output.is_none() {
+    if metadata_output && !processed_outputs.contains_key(&placement.src) {
         let metadata = metadata.ok_or_else(|| "missing Takeout metadata".to_string())?;
         let temp_size = fs::metadata(tmp_path)
             .map_err(|error| format!("inspect temporary output {}: {error}", tmp_path.display()))?
@@ -1614,6 +1899,15 @@ fn write_placement_with_sources(
                 ) {
                     Ok(warnings) => result.warnings.extend(warnings),
                     Err(error) => {
+                        if input_locators
+                            .get(&placement.src)
+                            .is_some_and(|locator| is_tgz_archive(&locator.archive_path))
+                        {
+                            return Err(format!(
+                                "metadata write failed for {}; output was not finalized to avoid re-reading its TGZ archive: {error}",
+                                dest.display()
+                            ));
+                        }
                         copy_source_into_temp(&placement.src, tmp_path, input_locators, zip_archives).map_err(|restore_error| {
                             format!("metadata write failed: {error}; restore output failed: {restore_error}")
                         })?;
@@ -1653,12 +1947,29 @@ fn write_placement_with_sources(
                 let video_temp = if input_locators.contains_key(video_source) {
                     let temp = temp_path_for(dest)?;
                     let video_temp_path: &Path = temp.as_ref();
-                    copy_source_into_temp(
-                        video_source,
-                        video_temp_path,
-                        input_locators,
-                        zip_archives,
-                    )?;
+                    if let Some(previous_output) = processed_outputs.get(video_source) {
+                        fs::copy(previous_output, video_temp_path).map_err(|error| {
+                            format!(
+                                "copy processed live-photo video {}: {error}",
+                                previous_output.display()
+                            )
+                        })?;
+                    } else if input_locators
+                        .get(video_source)
+                        .is_some_and(|locator| is_tgz_archive(&locator.archive_path))
+                    {
+                        return Err(
+                            "The TGZ live-photo video was not streamed before its photo; choose a separate or iPhone pair style to avoid re-reading the archive."
+                                .to_string(),
+                        );
+                    } else {
+                        copy_source_into_temp(
+                            video_source,
+                            video_temp_path,
+                            input_locators,
+                            zip_archives,
+                        )?;
+                    }
                     let duration_is_unknown = input_locators
                         .get(video_source)
                         .is_some_and(|locator| locator.video_duration_seconds.is_none());
@@ -1716,9 +2027,14 @@ fn write_placement_with_sources(
         return Err("Processing was cancelled.".to_string());
     }
     if control.is_paused() {
-        return Err(PAUSED_WRITE_MARKER.to_string());
+        if !streaming_archive_entry {
+            return Err(PAUSED_WRITE_MARKER.to_string());
+        }
     }
     drop(control);
+    if streaming_archive_entry {
+        wait_for_run_resume()?;
+    }
 
     if deferred_metadata.is_some() {
         *deferred_temp = Some(tmp);
@@ -1733,15 +2049,18 @@ fn write_placement_with_sources(
             )
         })?;
 
-        if metadata_output {
-            processed_outputs.insert(placement.src.clone(), dest.to_path_buf());
-        }
+        processed_outputs.insert(placement.src.clone(), dest.to_path_buf());
     }
 
     Ok(result)
 }
 
 type WorkerZipCache = HashMap<String, ZipArchive<fs::File>>;
+
+fn is_tgz_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".tgz") || path.ends_with(".tar.gz")
+}
 
 fn copy_source_into_temp(
     source_key: &str,
@@ -1751,7 +2070,10 @@ fn copy_source_into_temp(
 ) -> Result<(), String> {
     let output = fs::File::create(destination)
         .map_err(|error| format!("create temporary output {}: {error}", destination.display()))?;
-    let mut output = CancelWriter { file: output };
+    let mut output = CancelWriter {
+        file: output,
+        wait_while_paused: false,
+    };
     if let Some(locator) = input_locators.get(source_key) {
         if !Path::new(&locator.archive_path).is_dir()
             && Path::new(&locator.archive_path)
@@ -1793,26 +2115,79 @@ fn copy_source_into_temp(
 
 struct CancelWriter {
     file: fs::File,
+    wait_while_paused: bool,
+}
+
+struct ProgressReader<'a> {
+    inner: &'a mut dyn Read,
+    source: String,
+    file: String,
+    sender: mpsc::Sender<WorkerMessage>,
+    bytes_read: u64,
+    last_emitted: Instant,
+}
+
+impl<'a> ProgressReader<'a> {
+    fn new(
+        inner: &'a mut dyn Read,
+        source: String,
+        file: String,
+        sender: mpsc::Sender<WorkerMessage>,
+    ) -> Self {
+        Self {
+            inner,
+            source,
+            file,
+            sender,
+            bytes_read: 0,
+            last_emitted: Instant::now(),
+        }
+    }
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.bytes_read = self.bytes_read.saturating_add(count as u64);
+        if self.last_emitted.elapsed() >= Duration::from_millis(250) {
+            self.sender
+                .send(WorkerMessage::Progress {
+                    source: self.source.clone(),
+                    file: self.file.clone(),
+                    bytes_read: self.bytes_read,
+                })
+                .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error.to_string()))?;
+            self.last_emitted = Instant::now();
+        }
+        Ok(count)
+    }
 }
 
 impl Write for CancelWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let control = run_control()
-            .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "run control is unavailable"))?;
-        if control.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "processing was cancelled",
-            ));
+        loop {
+            let control = run_control()
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "run control is unavailable"))?;
+            if control.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "processing was cancelled",
+                ));
+            }
+            if !control.is_paused() {
+                return self.file.write(buffer);
+            }
+            drop(control);
+            if !self.wait_while_paused {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    PAUSED_WRITE_MARKER,
+                ));
+            }
+            wait_for_run_resume()
+                .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error))?;
         }
-        if control.is_paused() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                PAUSED_WRITE_MARKER,
-            ));
-        }
-        self.file.write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1962,7 +2337,43 @@ mod tests {
     use super::*;
     use crate::metadata::TakeoutMetadata;
     use crate::planner::{PlacementKind, TimeZoneMode};
+    use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir;
+
+    struct CountingTgzSource {
+        inner: crate::takeout::TgzSource,
+        visits: Arc<AtomicUsize>,
+        copies: Arc<AtomicUsize>,
+    }
+
+    impl Source for CountingTgzSource {
+        fn visit_entries(
+            &self,
+            visitor: &mut dyn FnMut(
+                &crate::archive::SourceEntry,
+                &mut dyn Read,
+            ) -> Result<(), String>,
+            cancelled: Option<&AtomicBool>,
+            on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.visits.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .visit_entries(visitor, cancelled, on_invalid_path)
+        }
+
+        fn copy_entry_to(&self, entry_path: &str, output: &mut dyn Write) -> Result<u64, String> {
+            self.copies.fetch_add(1, Ordering::Relaxed);
+            self.inner.copy_entry_to(entry_path, output)
+        }
+
+        fn hash_entry_prefix(&self, entry_path: &str) -> Result<blake3::Hash, String> {
+            self.inner.hash_entry_prefix(entry_path)
+        }
+
+        fn read_video_duration_seconds(&self, entry_path: &str) -> Result<Option<f64>, String> {
+            self.inner.read_video_duration_seconds(entry_path)
+        }
+    }
 
     #[test]
     fn deferred_metadata_keeps_outputs_temporary_until_batch_completion() {
@@ -2042,7 +2453,10 @@ mod tests {
             &HashMap::new(),
         )
         .expect("flush metadata batch");
-        let completion = receiver.recv().expect("receive completed output");
+        let completion = match receiver.recv().expect("receive completed output") {
+            WorkerMessage::Completed(completion) => completion,
+            WorkerMessage::Progress { .. } => panic!("unexpected progress message"),
+        };
 
         assert_eq!(
             fs::read(&destination).expect("read restored destination"),
@@ -2208,6 +2622,124 @@ mod tests {
         assert_eq!(
             fs::read(directory.path().join("second.jpg.out")).expect("read second output"),
             b"second image"
+        );
+    }
+
+    #[test]
+    fn tgz_media_are_extracted_in_one_archive_stream() {
+        let directory = tempdir().expect("create test directory");
+        let archive_path = directory.path().join("takeout.tgz");
+        let file = fs::File::create(&archive_path).expect("create TGZ");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        for (path, data) in [
+            ("Photos/first.bin", b"first media".as_slice()),
+            ("Photos/second.bin", b"second media".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, path, data)
+                .expect("append media");
+        }
+        archive
+            .into_inner()
+            .expect("finish tar stream")
+            .finish()
+            .expect("finish gzip stream");
+
+        let visits = Arc::new(AtomicUsize::new(0));
+        let copies = Arc::new(AtomicUsize::new(0));
+        let source: Arc<dyn Source> = Arc::new(CountingTgzSource {
+            inner: crate::takeout::TgzSource {
+                path: archive_path.clone(),
+            },
+            visits: visits.clone(),
+            copies: copies.clone(),
+        });
+        let mut input_locators = HashMap::new();
+        let mut tasks = Vec::new();
+        for (name, size) in [("first.bin", 11), ("second.bin", 12)] {
+            let entry_path = format!("Photos/{name}");
+            let source_key = format!("{}::{entry_path}", archive_path.display());
+            input_locators.insert(
+                source_key.clone(),
+                InputLocator {
+                    source: source.clone(),
+                    archive_path: archive_path.to_string_lossy().to_string(),
+                    entry_path,
+                    video_duration_seconds: None,
+                },
+            );
+            let destination = directory.path().join(format!("out-{name}"));
+            tasks.push(ProcessingTask {
+                item: MediaItem {
+                    source: source_key.clone(),
+                    filename: name.to_string(),
+                    album: None,
+                    additional_albums: Vec::new(),
+                    date: None,
+                    time: None,
+                    tz: None,
+                    size_bytes: size,
+                    is_photo: true,
+                    is_video: false,
+                    is_live: false,
+                    live_pair_partner: None,
+                    live_content_identifier: None,
+                    live_pair_video: false,
+                    embedded_motion_video: false,
+                    live_warning: None,
+                    favorite: false,
+                    archived: false,
+                    trashed: false,
+                    edited: false,
+                    has_json: false,
+                    duplicate_of: None,
+                    metadata: None,
+                },
+                archive_path: archive_path.to_string_lossy().to_string(),
+                placements: vec![Placement {
+                    src: source_key,
+                    dest: destination.to_string_lossy().to_string(),
+                    kind: PlacementKind::Original,
+                    tags: Vec::new(),
+                    live_action: None,
+                }],
+            });
+        }
+
+        run_control().lock().expect("lock run control").reset();
+        let (sender, receiver) = mpsc::channel();
+        process_tgz_archive(
+            archive_path.to_string_lossy().to_string(),
+            tasks,
+            sender,
+            PlannerSettings::default(),
+            Arc::new(input_locators),
+            Path::new(""),
+            false,
+        )
+        .expect("process TGZ archive");
+
+        let mut completed = 0;
+        while let Ok(message) = receiver.try_recv() {
+            if let WorkerMessage::Completed(completion) = message {
+                completion.result.expect("write TGZ output");
+                completed += 1;
+            }
+        }
+        assert_eq!(completed, 2);
+        assert_eq!(visits.load(Ordering::Relaxed), 1);
+        assert_eq!(copies.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            fs::read(directory.path().join("out-first.bin")).expect("read first output"),
+            b"first media"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("out-second.bin")).expect("read second output"),
+            b"second media"
         );
     }
 

@@ -36,6 +36,7 @@ export default function ProgressPage() {
     let completionHandled = false;
     let statusRequestPending = false;
     let sawEngineProgress = false;
+    let interval: number | null = null;
 
     const observeStartPromise = (promise: Promise<ProcessingStartResult>) => {
       if (handledStartProcessingPromise === promise) return;
@@ -57,6 +58,7 @@ export default function ProgressPage() {
         navigate('/done');
       }).catch((reason: unknown) => {
         startProcessingOutcomeHandled = true;
+        console.error('[Takeback] start_processing failed', reason);
         setStatus('Failed');
         setError(reason instanceof Error ? reason.message : String(reason));
       }).finally(() => {
@@ -68,10 +70,18 @@ export default function ProgressPage() {
       if (!progress.stage) sawEngineProgress = true;
       setProgress(progress);
     }).then((dispose) => {
-      if (active) unlisten = dispose;
+      if (active) {
+        unlisten = dispose;
+        void refreshStatus();
+        interval = window.setInterval(refreshStatus, 1000);
+      }
       else dispose();
     }).catch((reason: unknown) => {
-      if (active) setError(reason instanceof Error ? reason.message : String(reason));
+      if (active) {
+        setError(`Could not listen for processing progress: ${reason instanceof Error ? reason.message : String(reason)}`);
+        void refreshStatus();
+        interval = window.setInterval(refreshStatus, 1000);
+      }
     });
 
     const refreshStatus = async () => {
@@ -113,21 +123,23 @@ export default function ProgressPage() {
           }
           startProcessingOutcomeHandled = false;
           setStatus('Preparing');
+          console.error('[Takeback] Invoking start_processing');
           startProcessingPromise = callCommand('start_processing', { settings });
         }
         if (startProcessingPromise) observeStartPromise(startProcessingPromise);
       } catch (reason: unknown) {
-        if (active) setError(reason instanceof Error ? reason.message : String(reason));
+        if (active) {
+          setStatus('Failed');
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
       } finally {
         statusRequestPending = false;
       }
     };
-    void refreshStatus();
-    const interval = window.setInterval(refreshStatus, 1000);
     return () => {
       active = false;
       unlisten?.();
-      window.clearInterval(interval);
+      if (interval !== null) window.clearInterval(interval);
     };
   }, [claimStart, navigate, setCounts, setProgress, setReport, setStatus]);
 
@@ -160,9 +172,10 @@ export default function ProgressPage() {
     : run.status === 'Preparing'
       ? 'Preparing…'
       : `${run.completed.toLocaleString()} of ${run.total.toLocaleString()} files`;
-  const terminalStatus = run.status === 'Failed'
+  const failedStatus = run.status === 'Failed'
     || run.status === 'Blocked'
     || run.status === 'Cancelled';
+  const terminalStatus = failedStatus || run.status === 'Complete';
 
   return (
     <PageFrame
@@ -173,8 +186,18 @@ export default function ProgressPage() {
         <>
           <span className="footer-note">{run.status}</span>
           <div className="footer-buttons">
-            {terminalStatus ? (
-              <Button variant="accent" onClick={() => navigate('/preferences')}>Back to preferences</Button>
+            <Button onClick={() => navigate('/preferences')}>Back</Button>
+            {failedStatus ? (
+              <>
+                <Button variant="accent" onClick={() => {
+                  setError('');
+                  useRunStore.getState().reset();
+                  setPaused(false);
+                }}>Retry</Button>
+                <Button onClick={() => navigate('/done')}>Next</Button>
+              </>
+            ) : run.status === 'Complete' ? (
+              <Button variant="accent" onClick={() => navigate('/done')}>Next</Button>
             ) : (
               <>
                 <Button disabled={run.status === 'Ready' || run.status === 'Preparing' || run.status === 'Cancelling'} onClick={() => void togglePause()}>

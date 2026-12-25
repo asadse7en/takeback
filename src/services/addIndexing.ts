@@ -1,5 +1,5 @@
 import { Channel } from '@tauri-apps/api/core';
-import { callCommand, type ScanProgress } from '@/lib/api';
+import { callCommand, type ScanProgress, type TakeoutIndexSnapshot } from '@/lib/api';
 
 declare global {
   interface ImportMetaEnv {
@@ -33,6 +33,7 @@ export type IndexStats = {
 export type IndexingSnapshot = {
   files: TakeoutFile[];
   stats: IndexStats;
+  index: TakeoutIndexSnapshot | null;
   hasStartedIndexing: boolean;
   announcement: string;
 };
@@ -84,21 +85,11 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function countStats(progress: ScanProgress): IndexStats | null {
-  const counts = progress.result?.counts;
-  if (!counts) return null;
-  return {
-    photos: counts.photos,
-    videos: counts.videos,
-    livePhotos: counts.live,
-    bytesRead: Math.round(counts.totalGb * 1_000_000_000),
-  };
-}
-
 export class TauriTakeoutIndexingService implements TakeoutIndexingService {
   private files: TakeoutFile[] = [];
   private listeners = new Set<(snapshot: IndexingSnapshot) => void>();
   private stats = emptyStats();
+  private index: TakeoutIndexSnapshot | null = null;
   private activeId: string | null = null;
   private activePhase: 'scanning' | 'cleaning' | null = null;
   private activeStart: Promise<string> | null = null;
@@ -206,7 +197,13 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
       return;
     }
 
-    await callCommand('remove_source', { sourceId: file.id });
+    const result = await callCommand('remove_source', { sourceId: file.id });
+    if (result.files.length === 0) {
+      this.index = null;
+      this.stats = emptyStats();
+    } else if (this.index) {
+      this.index = await callCommand('get_takeout_index', {});
+    }
     this.pathKeysById.delete(id);
     this.files = this.files.filter((item) => item.id !== id);
     this.publish();
@@ -263,20 +260,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     }
 
     if (progress.stage === 'done') {
-      const nextStats = countStats(progress);
-      const file = this.files.find((item) => item.id === id);
-      if (nextStats) this.stats = nextStats;
-      this.files = this.files.map((item) =>
-        item.id === id
-          ? { ...item, status: 'indexed', itemsRead: progress.entriesSeen, currentPath: '', error: undefined }
-          : item
-      );
-      if (file) {
-        this.announcement = nextStats
-          ? `Indexed: ${file.name}`
-          : `Indexed: ${file.name}. Scan counts were not returned.`;
-      }
-      setTimeout(() => this.finishActive(id), 0);
+      void this.loadIndex(id, progress);
       return;
     }
 
@@ -286,6 +270,36 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
         ? 'Scan cancelled.'
         : progress.error || 'The scan failed.'
     );
+  }
+
+  private async loadIndex(id: string, progress: ScanProgress) {
+    try {
+      const index = await callCommand('get_takeout_index', {});
+      if (this.activeId !== id) return;
+      this.index = index;
+      console.error('[Takeback] Index loaded', {
+        entries: index.entries.length,
+        albums: index.albums.length,
+        totalBytes: index.totalBytes,
+      });
+      this.stats = {
+        photos: index.counts.photos,
+        videos: index.counts.videos,
+        livePhotos: index.counts.live,
+        bytesRead: index.totalBytes,
+      };
+      const file = this.files.find((item) => item.id === id);
+      this.files = this.files.map((item) =>
+        item.id === id
+          ? { ...item, status: 'indexed', itemsRead: progress.entriesSeen, currentPath: '', error: undefined }
+          : item
+      );
+      if (file) this.announcement = `Indexed: ${file.name}`;
+      this.publish();
+      this.finishActive(id);
+    } catch (reason) {
+      this.failActive(id, `Scan finished but its index could not be loaded: ${errorMessage(reason)}`);
+    }
   }
 
   private failActive(id: string, message: string) {
@@ -333,6 +347,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     return {
       files: [...this.files],
       stats: this.stats,
+      index: this.index,
       hasStartedIndexing: this.hasStartedIndexing,
       announcement: this.announcement,
     };
@@ -390,6 +405,7 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
   private nextId = 1;
   private hasStartedIndexing = false;
   private announcement = '';
+  private index: TakeoutIndexSnapshot | null = null;
 
   async addFiles(paths: string[]): Promise<AddFilesResult> {
     let duplicates = 0;
@@ -460,6 +476,7 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
     return {
       files: [...this.files],
       stats: this.calculateStats(),
+      index: this.index,
       hasStartedIndexing: this.hasStartedIndexing,
       announcement: this.announcement,
     };

@@ -23,6 +23,45 @@ export type ScanSourcesResult = {
   warnings: string[];
 };
 
+export type IndexedEntry = {
+  archivePath: string;
+  path: string;
+  entryPath: string;
+  size: number;
+  entryType: 'photo' | 'video' | 'jsonSidecar' | 'albumMetadata' | 'other';
+  album: string | null;
+  trashed: boolean;
+  archived: boolean;
+  embeddedMotionVideo: boolean;
+  videoDurationSeconds: number | null;
+  sidecarArchivePath: string | null;
+  sidecarPath: string | null;
+  sidecarMatch: string | null;
+  metadata: {
+    title: string | null;
+    description: string | null;
+    photoTakenTime: number | null;
+    creationTime: number | null;
+    latitude: number | null;
+    longitude: number | null;
+    altitude: number | null;
+    people: string[];
+    favorited: boolean;
+    archived: boolean;
+    trashed: boolean;
+    url: string | null;
+  } | null;
+};
+
+export type TakeoutIndexSnapshot = {
+  files: string[];
+  entries: IndexedEntry[];
+  albums: string[];
+  counts: { photos: number; videos: number; live: number; totalGb: number };
+  totalBytes: number;
+  warnings: string[];
+};
+
 export type ScanProgress = {
   archiveIndex: number;
   archiveCount: number;
@@ -135,6 +174,7 @@ export type BackendCommandContracts = {
     args: { paths: string[]; onEvent: Channel<ScanProgress> };
     result: string;
   };
+  get_takeout_index: { args: Record<string, never>; result: TakeoutIndexSnapshot };
   cancel_scan: { args: Record<string, never>; result: boolean };
   remove_source: { args: { sourceId: string }; result: ScanSourcesResult };
   get_preview: { args: { settings: Settings }; result: PreviewResult };

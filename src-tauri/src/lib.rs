@@ -32,6 +32,7 @@ pub fn run() {
             commands::export_report,
             commands::scan_sources,
             commands::start_scan,
+            commands::get_takeout_index,
             commands::cancel_scan,
             commands::pause_run,
             commands::resume_run,

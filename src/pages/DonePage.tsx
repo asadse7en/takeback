@@ -46,7 +46,8 @@ export default function DonePage() {
         <>
           <Button onClick={() => navigate('/add')}><RotateCcw size={14} />Start over</Button>
           <div className="footer-buttons">
-            <Button onClick={() => navigate('/report')}>Export report</Button>
+            <Button onClick={() => navigate('/progress')}>Back</Button>
+            <Button onClick={() => navigate('/report')}>Next: Report</Button>
             <Button variant="accent" disabled={!report} onClick={() => {
               if (report) void openPath(report.outputFolder).catch((reason: unknown) => {
                 setError(reason instanceof Error ? reason.message : String(reason));

@@ -33,75 +33,6 @@
   color: var(--tb-color-accent-ink);
 }
 
-.app-navigation {
-  position: sticky;
-  top: 0;
-  display: flex;
-  width: 188px;
-  height: 100vh;
-  flex: 0 0 188px;
-  flex-direction: column;
-  border-right: 1px solid var(--tb-color-divider);
-  padding: 14px 12px;
-}
-
-.app-brand {
-  display: flex;
-  height: 40px;
-  flex: none;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 30px;
-  padding: 0 2px;
-}
-
-.app-brand__mark {
-  width: 16px;
-  height: 16px;
-  flex: none;
-}
-
-.app-navigation__items {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.app-navigation__link {
-  position: relative;
-  display: flex;
-  height: 40px;
-  align-items: center;
-  gap: 10px;
-  border-radius: 6px;
-  padding: 0 12px;
-  color: var(--tb-color-ink);
-  font-size: 13px;
-  text-decoration: none;
-}
-
-.app-navigation__icon {
-  flex: none;
-  color: var(--tb-color-muted);
-}
-
-.app-navigation__link[aria-current='page'] {
-  background: var(--tb-color-surface);
-  font-weight: 600;
-}
-
-.app-navigation__link[aria-current='page']::before {
-  position: absolute;
-  top: 10px;
-  bottom: 10px;
-  left: 0;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--tb-color-accent-deep);
-  content: '';
-}
-
-.app-navigation__link:focus-visible,
 .ui-button:focus-visible,
 .icon-button:focus-visible,
 .drop-zone:focus-visible,
@@ -116,9 +47,9 @@
 }
 
 .app-main {
+  width: 100%;
   min-width: 0;
   min-height: 100vh;
-  flex: 1;
 }
 
 .page-frame {
@@ -689,18 +620,21 @@
 }
 
 .disk-meter span:nth-child(1) {
-  width: 54%;
+  width: 0;
   border-right: 2px solid var(--tb-color-surface);
   background: var(--tb-color-disk-used);
 }
 
 .disk-meter span:nth-child(2) {
-  width: 26%;
   background: var(--tb-color-accent-deep);
 }
 
 .disk-meter span:nth-child(3) {
   flex: 1;
+}
+
+.disk-meter--short span:nth-child(2) {
+  background: var(--tb-color-danger);
 }
 
 .disk-legend {
@@ -1801,11 +1735,6 @@
 }
 
 @media (max-width: 1150px) {
-  .app-navigation {
-    width: 164px;
-    flex-basis: 164px;
-  }
-
   .page-content {
     padding-right: 20px;
     padding-left: 20px;

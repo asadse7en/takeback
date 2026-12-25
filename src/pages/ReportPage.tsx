@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { save } from '@tauri-apps/plugin-dialog';
 import { Disc3, File, FileText, Image, Trash2 } from 'lucide-react';
 import { Button, PageFrame, Panel, PhotoThumb } from '@/components/Ui';
@@ -6,6 +7,7 @@ import { callCommand, type ReportFormat } from '@/lib/api';
 import { useReportStore } from '@/store/report';
 
 export default function ReportPage() {
+  const navigate = useNavigate();
   const report = useReportStore((state) => state.report);
   const setReport = useReportStore((state) => state.setReport);
   const [format, setFormat] = useState<ReportFormat>('csv');
@@ -81,6 +83,7 @@ export default function ReportPage() {
         <>
           <span className="footer-note">{message || (report ? `Ready to save as ${format.toUpperCase()}` : 'Run processing to create a report')}</span>
           <div className="footer-buttons">
+            <Button onClick={() => navigate('/done')}>Back</Button>
             <label className="format-select">
               <span className="visually-hidden">Report format</span>
               <select value={format} onChange={(event) => setFormat(event.target.value as ReportFormat)}>
@@ -89,6 +92,7 @@ export default function ReportPage() {
             </label>
             <Button disabled={!report} onClick={() => void copySummary()}>Copy summary</Button>
             <Button variant="accent" disabled={!report} onClick={() => void exportReport()}>Save report</Button>
+            <Button variant="accent" onClick={() => navigate('/review')}>Next: Review</Button>
           </div>
         </>
       }

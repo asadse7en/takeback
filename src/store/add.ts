@@ -4,10 +4,12 @@ import {
   type IndexStats,
   type TakeoutFile,
 } from '@/services/addIndexing';
+import type { TakeoutIndexSnapshot } from '@/lib/api';
 
 type AddStore = {
   files: TakeoutFile[];
   stats: IndexStats;
+  index: TakeoutIndexSnapshot | null;
   hasStartedIndexing: boolean;
   announcement: string;
   notice: string;
@@ -34,6 +36,7 @@ const useAddStore = create<AddStore>((set) => {
   return {
     files: [],
     stats: { photos: 0, videos: 0, livePhotos: 0, bytesRead: 0 },
+    index: null,
     hasStartedIndexing: false,
     announcement: '',
     notice: '',
@@ -92,6 +95,7 @@ takeoutIndexingService.subscribe((snapshot) => {
   useAddStore.setState({
     files: snapshot.files,
     stats: snapshot.stats,
+    index: snapshot.index,
     hasStartedIndexing: snapshot.hasStartedIndexing,
     announcement: snapshot.announcement,
   });

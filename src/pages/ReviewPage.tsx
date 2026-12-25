@@ -88,8 +88,10 @@ export default function ReviewPage() {
         <>
           <span className="footer-note">{selectedIndex || 0} of {filteredItems.length.toLocaleString()} selected</span>
           <div className="footer-buttons">
+            <Button onClick={() => navigate('/report')}>Back</Button>
             <Button className={applySimilar ? 'is-pressed' : ''} disabled={!selected} onClick={() => setApplySimilar((value) => !value)}>Apply to all similar</Button>
             <Button variant="accent" disabled={!selected || busy || (choice === 'pickDate' && !pickedDate)} onClick={() => void apply()}>{busy ? 'Applying…' : 'Apply'}</Button>
+            <Button onClick={() => navigate('/add')}>Start over</Button>
           </div>
         </>
       }

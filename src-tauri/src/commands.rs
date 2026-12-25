@@ -130,6 +130,7 @@ struct PreviewIndexData {
     source_paths: Vec<String>,
     indexed_archives: HashMap<String, bool>,
     index_version: u64,
+    live_video_durations: HashMap<(String, String), Option<f64>>,
     cached_preview: Option<CachedPreview>,
 }
 
@@ -201,6 +202,7 @@ fn scan_into_preview_state(
 
     if !new_paths.is_empty() {
         state.index_version = state.index_version.wrapping_add(1);
+        state.live_video_durations.clear();
     }
     let PreviewIndexData {
         index: index_slot,
@@ -247,6 +249,7 @@ fn remove_source_from_preview_state(
     if let Some(index) = state.index.as_ref() {
         index.remove_archive(&indexed_path)?;
         state.index_version = state.index_version.wrapping_add(1);
+        state.live_video_durations.clear();
     }
     state
         .source_paths
@@ -326,8 +329,8 @@ pub async fn get_preview(
             return Ok(cached);
         }
 
-        let (index_version, mut entries, sample_sources) = {
-            let state = index_state.lock().map_err(|error| {
+        let (index_version, entries, sample_sources) = {
+            let mut state = index_state.lock().map_err(|error| {
                 AppError::Other(format!("Preview index is unavailable: {error}"))
             })?;
             let Some(index) = state.index.as_ref() else {
@@ -342,13 +345,11 @@ pub async fn get_preview(
                 .into_iter()
                 .map(|entry| format!("{}::{}", entry.archive_path, entry.path))
                 .collect::<HashSet<_>>();
-            (
-                state.index_version,
-                index.processing_entries().map_err(AppError::Other)?,
-                sample_sources,
-            )
+            let mut entries = index.processing_entries().map_err(AppError::Other)?;
+            hydrate_live_video_durations(&mut entries, &mut state.live_video_durations)
+                .map_err(AppError::Other)?;
+            (state.index_version, entries, sample_sources)
         };
-        hydrate_live_video_durations(&mut entries).map_err(AppError::Other)?;
         let items = items_from_entries(entries, settings.time_zone).map_err(AppError::Other)?;
 
         let planner_settings =
@@ -399,6 +400,7 @@ pub async fn start_processing(
     app: tauri::AppHandle,
     preview_state: State<'_, PreviewIndexState>,
 ) -> Result<ProcessingStartResult> {
+    eprintln!("Takeback: start_processing invoked.");
     let running_guard = ProcessingRunGuard::acquire()
         .ok_or_else(|| AppError::Other("A processing run is already active.".to_string()))?;
     let index = preview_state.0.clone();
@@ -412,7 +414,7 @@ pub async fn start_processing(
         if _running_guard.is_cancelled() {
             return Ok(cancelled_processing_result());
         }
-        let (mut entries, all_entries, expanded_source_paths) = {
+        let (entries, all_entries, expanded_source_paths) = {
             let mut guard = index
                 .lock()
                 .map_err(|error| AppError::Other(format!("Source index is unavailable: {error}")))?;
@@ -421,16 +423,19 @@ pub async fn start_processing(
                     "Scan Takeout files before starting processing.".to_string(),
                 ));
             };
-            let entries = index.processing_entries().map_err(AppError::Other)?;
+            let mut entries = index.processing_entries().map_err(AppError::Other)?;
             let all_entries = index.entries().map_err(AppError::Other)?;
             let source_paths = guard.source_paths.clone();
+            hydrate_live_video_durations(&mut entries, &mut guard.live_video_durations)
+                .map_err(AppError::Other)?;
             guard.cached_preview = None;
+            eprintln!(
+                "Takeback: index loaded ({} media entries, {} total entries).",
+                entries.len(),
+                all_entries.len()
+            );
             (entries, all_entries, source_paths)
         };
-        if _running_guard.is_cancelled() {
-            return Ok(cancelled_processing_result());
-        }
-        hydrate_live_video_durations(&mut entries).map_err(AppError::Other)?;
         if _running_guard.is_cancelled() {
             return Ok(cancelled_processing_result());
         }
@@ -484,6 +489,11 @@ pub async fn start_processing(
             &output_root,
             &manifest,
         )?;
+        eprintln!(
+            "Takeback: plan built ({} items, {} placements).",
+            items.len(),
+            placements.len()
+        );
         if _running_guard.is_cancelled() {
             return Ok(cancelled_processing_result());
         }
@@ -561,7 +571,8 @@ pub async fn start_processing(
             return Ok(cancelled_processing_result());
         }
         let started = std::time::Instant::now();
-        let summary = engine::start_indexed_run_with_manifest(
+        eprintln!("Takeback: extraction started.");
+        let summary = match engine::start_indexed_run_with_manifest(
             &app,
             &planner_settings,
             &items,
@@ -571,8 +582,18 @@ pub async fn start_processing(
             &exiftool_path,
             manifest,
             &_running_guard.cancelled,
-        )
-        .map_err(AppError::Other)?;
+        ) {
+            Ok(summary) => summary,
+            Err(error) => {
+                eprintln!("Takeback: extraction failed: {error}");
+                return Err(AppError::Other(error));
+            }
+        };
+        eprintln!(
+            "Takeback: extraction finished ({} processed, {} failed).",
+            summary.processed,
+            summary.failed
+        );
 
         let mut warnings = summary.warnings.clone();
         let archive_count = expanded_source_paths
@@ -681,6 +702,24 @@ pub async fn scan_sources(
     })
     .await
     .map_err(|error| AppError::Other(format!("Could not scan sources: {error}")))?
+}
+
+#[tauri::command]
+pub async fn get_takeout_index(
+    preview_state: State<'_, PreviewIndexState>,
+) -> Result<crate::takeout::TakeoutIndexSnapshot> {
+    let data = preview_state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = data
+            .lock()
+            .map_err(|error| AppError::Other(format!("Source index is unavailable: {error}")))?;
+        let index = state.index.as_ref().ok_or_else(|| {
+            AppError::Other("Scan Takeout files before loading the index.".to_string())
+        })?;
+        crate::takeout::snapshot_from_index(&state.source_paths, index).map_err(AppError::Other)
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("Could not load Takeout index: {error}")))?
 }
 
 #[tauri::command]
@@ -909,25 +948,66 @@ fn plan_with_existing_paths(
 
 fn hydrate_live_video_durations(
     entries: &mut [crate::archive::IndexedEntry],
+    cached_durations: &mut HashMap<(String, String), Option<f64>>,
 ) -> std::result::Result<(), String> {
     let photo_keys = entries
         .iter()
         .filter(|entry| entry.entry_type == crate::archive::EntryType::Photo)
         .map(|entry| {
             let (parent, base) = crate::takeout::matcher::live_path_key(&entry.path);
-            (entry.archive_path.to_lowercase(), parent, base)
+            (archive_index_key(&entry.archive_path), parent, base)
         })
         .collect::<HashSet<_>>();
-    for entry in entries.iter_mut().filter(|entry| {
+    let mut pending_by_archive: HashMap<String, Vec<(usize, (String, String))>> = HashMap::new();
+    for (index, entry) in entries.iter_mut().enumerate().filter(|(_, entry)| {
         entry.entry_type == crate::archive::EntryType::Video
             && entry.video_duration_seconds.is_none()
     }) {
         let (parent, base) = crate::takeout::matcher::live_path_key(&entry.path);
-        if photo_keys.contains(&(entry.archive_path.to_lowercase(), parent, base)) {
-            entry.video_duration_seconds = crate::takeout::read_video_duration_seconds(
-                &entry.archive_path,
-                &entry.entry_path,
-            )?;
+        let archive_key = archive_index_key(&entry.archive_path);
+        if !photo_keys.contains(&(archive_key.clone(), parent, base))
+            || archive_key.ends_with(".tgz")
+            || archive_key.ends_with(".tar.gz")
+        {
+            continue;
+        }
+        let key = (archive_key.clone(), entry.entry_path.clone());
+        if let Some(duration) = cached_durations.get(&key) {
+            entry.video_duration_seconds = *duration;
+        } else {
+            pending_by_archive
+                .entry(archive_key)
+                .or_default()
+                .push((index, key));
+        }
+    }
+
+    for (archive_key, pending) in pending_by_archive {
+        let archive_path = entries[pending[0].0].archive_path.clone();
+        let entry_paths = pending
+            .iter()
+            .map(|(index, _)| entries[*index].entry_path.clone())
+            .collect::<Vec<_>>();
+        let durations = if Path::new(&archive_path).is_dir() {
+            entry_paths
+                .iter()
+                .map(|entry_path| {
+                    Ok((
+                        entry_path.clone(),
+                        crate::takeout::read_video_duration_seconds(&archive_path, entry_path)?,
+                    ))
+                })
+                .collect::<std::result::Result<HashMap<_, _>, String>>()?
+        } else {
+            crate::takeout::read_zip_video_duration_seconds_batch(&archive_path, &entry_paths)?
+        };
+        for ((index, key), entry_path) in pending.into_iter().zip(entry_paths) {
+            let duration = durations
+                .get(&entry_path)
+                .copied()
+                .ok_or_else(|| format!("missing video duration result for {entry_path}"))?;
+            cached_durations.insert((archive_key.clone(), key.1), duration);
+            entries[index].video_duration_seconds = duration;
         }
     }
     Ok(())
@@ -1665,6 +1745,9 @@ mod tests {
             key: cached_key,
             result: PreviewResult::default(),
         });
+        state
+            .live_video_durations
+            .insert(("media.zip".to_string(), "video.mov".to_string()), None);
         assert_eq!(
             state.indexed_archives.get(&archive_index_key(&media_path)),
             Some(&true)
@@ -1695,6 +1778,7 @@ mod tests {
             state.cached_preview.as_ref().map(|cached| cached.key),
             Some(preview_cache_key(settings_hash, state.index_version))
         );
+        assert!(state.live_video_durations.is_empty());
 
         let index = state.index.as_ref().expect("persistent temp index");
         assert_eq!(
@@ -1719,6 +1803,7 @@ mod tests {
         );
         assert_eq!(removal.files, vec![media_path.clone()]);
         assert_eq!(removal.counts.photos, 1);
+        assert!(state.live_video_durations.is_empty());
         let remaining_media = state
             .index
             .as_ref()
@@ -1748,7 +1833,8 @@ mod tests {
         .expect("index synthetic folder")
         .media_entries()
         .expect("read indexed media");
-        hydrate_live_video_durations(&mut entries).expect("read candidate duration");
+        hydrate_live_video_durations(&mut entries, &mut HashMap::new())
+            .expect("read candidate duration");
 
         let candidate = entries
             .iter()
@@ -1760,6 +1846,71 @@ mod tests {
             .expect("find unmatched video");
         assert_eq!(candidate.video_duration_seconds, Some(2.5));
         assert_eq!(unmatched.video_duration_seconds, None);
+    }
+
+    #[test]
+    fn live_duration_hydration_caches_missing_zip_durations() {
+        let directory = tempdir().expect("create duration cache folder");
+        let archive_path = directory.path().join("takeout.zip");
+        let archive_path_string = archive_path.to_string_lossy().into_owned();
+        let photo_path = "Photos/IMG_1.jpg";
+        let video_path = "Photos/IMG_1.mov";
+        let duration_photo_path = "Photos/IMG_2.jpg";
+        let duration_video_path = "Photos/IMG_2.mov";
+        let duration_video = movie_with_duration();
+        write_index_test_archive(
+            &archive_path,
+            &[
+                (photo_path, b"photo"),
+                (video_path, b"video without duration"),
+                (duration_photo_path, b"photo"),
+                (duration_video_path, &duration_video),
+            ],
+        );
+        let mut entries = crate::takeout::index_explicit_sources(&[archive_path_string.clone()])
+            .expect("index duration test archive")
+            .media_entries()
+            .expect("read duration test media");
+        let mut cached_durations = HashMap::new();
+
+        hydrate_live_video_durations(&mut entries, &mut cached_durations)
+            .expect("read missing duration");
+        assert_eq!(
+            cached_durations.get(&(
+                archive_index_key(&archive_path_string),
+                video_path.to_string()
+            )),
+            Some(&None)
+        );
+        assert_eq!(
+            cached_durations.get(&(
+                archive_index_key(&archive_path_string),
+                duration_video_path.to_string()
+            )),
+            Some(&Some(2.5))
+        );
+
+        fs::write(
+            &archive_path,
+            b"archive is unavailable after the first lookup",
+        )
+        .expect("replace test archive");
+        hydrate_live_video_durations(&mut entries, &mut cached_durations)
+            .expect("reuse cached missing duration");
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.entry_path == video_path)
+                .and_then(|entry| entry.video_duration_seconds),
+            None
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.entry_path == duration_video_path)
+                .and_then(|entry| entry.video_duration_seconds),
+            Some(2.5)
+        );
     }
 
     #[test]

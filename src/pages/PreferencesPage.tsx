@@ -7,6 +7,7 @@ import {
 import { open } from '@tauri-apps/plugin-dialog';
 import { Button, PageFrame, Panel, SegmentedControl, Toggle } from '@/components/Ui';
 import { callCommand, type PreviewNode, type PreviewResult } from '@/lib/api';
+import { useAddStore } from '@/store/add';
 import { useRunStore } from '@/store/run';
 import { useSettingsStore } from '@/store/settings';
 import type { Settings } from '@/types/app';
@@ -64,6 +65,7 @@ export default function PreferencesPage() {
   const navigate = useNavigate();
   const settings = useSettingsStore((state) => state.settings);
   const updateSettings = useSettingsStore((state) => state.updateSettings);
+  const index = useAddStore((state) => state.index);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
@@ -71,21 +73,39 @@ export default function PreferencesPage() {
   const [preview, setPreview] = useState<PreviewResult>({
     files: [], tree: [], warnings: [], requiredBytes: 0, freeBytes: 0,
   });
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
   const [error, setError] = useState('');
   const previewRequestId = useRef(0);
   const previewTree = useMemo(() => flattenTree(preview.tree), [preview.tree]);
   const outputName = preview.tree[0]?.name ?? 'Photo Library';
   const freeAfter = Math.max(0, preview.freeBytes - preview.requiredBytes);
+  const requiredPercent = preview.freeBytes > 0
+    ? Math.min(100, (preview.requiredBytes / preview.freeBytes) * 100)
+    : preview.requiredBytes > 0 ? 100 : 0;
+  const freeAfterPercent = 100 - requiredPercent;
 
   useEffect(() => {
-    if (!settings) return;
+    if (!settings || !index) {
+      setPreview({ files: [], tree: [], warnings: [], requiredBytes: 0, freeBytes: 0 });
+      setPreviewLoading(false);
+      setPreviewError('');
+      return;
+    }
     const requestId = ++previewRequestId.current;
+    setPreviewError('');
+    setPreviewLoading(false);
     const timer = window.setTimeout(() => {
+      setPreviewLoading(true);
       callCommand('get_preview', { settings }).then((result) => {
-        if (previewRequestId.current === requestId) setPreview(result);
+        if (previewRequestId.current === requestId) {
+          setPreview(result);
+          setPreviewLoading(false);
+        }
       }).catch((reason: unknown) => {
         if (previewRequestId.current === requestId) {
-          setError(reason instanceof Error ? reason.message : String(reason));
+          setPreviewError(reason instanceof Error ? reason.message : String(reason));
+          setPreviewLoading(false);
         }
       });
     }, 120);
@@ -93,7 +113,7 @@ export default function PreferencesPage() {
       window.clearTimeout(timer);
       if (previewRequestId.current === requestId) previewRequestId.current += 1;
     };
-  }, [settings]);
+  }, [index, settings]);
 
   if (!settings) return null;
 
@@ -106,6 +126,10 @@ export default function PreferencesPage() {
   };
   const start = async () => {
     if (!settings) return;
+    if (!index) {
+      setError('Scan Takeout files before starting processing.');
+      return;
+    }
     setError('');
     try {
       await callCommand('save_settings', { settings });
@@ -130,7 +154,7 @@ export default function PreferencesPage() {
             </label>
             <div className="footer-buttons">
               <Button onClick={() => navigate('/add')}>Back</Button>
-              <Button variant="accent" onClick={() => void start()}>Start</Button>
+              <Button variant="accent" disabled={!index} onClick={() => void start()}>Start</Button>
             </div>
           </>
         }
@@ -143,8 +167,11 @@ export default function PreferencesPage() {
                 <div className="output-path"><Folder size={17} aria-hidden="true" />{settings.outputFolder ?? outputName}</div>
                 <Button onClick={() => void browseOutput()}>Browse</Button>
               </div>
-              <div className="disk-meter" aria-label={`Required ${folderSize(preview.requiredBytes)}, free ${folderSize(preview.freeBytes)}`}>
-                <span /><span /><span />
+              <div
+                className={`disk-meter${preview.requiredBytes > preview.freeBytes ? ' disk-meter--short' : ''}`}
+                aria-label={`Required ${folderSize(preview.requiredBytes)}, free ${folderSize(freeAfter)} after processing`}
+              >
+                <span style={{ width: '0%' }} /><span style={{ width: `${requiredPercent}%` }} /><span style={{ width: `${freeAfterPercent}%` }} />
               </div>
               <div className="disk-legend">
                 <span>Disk space</span>
@@ -154,7 +181,7 @@ export default function PreferencesPage() {
             </Panel>
 
             <Panel className="preference-list">
-              <PreferenceRow icon={<FolderOpen />} title="Albums" detail="From the indexed Takeout files">
+              <PreferenceRow icon={<FolderOpen />} title="Albums" detail={index ? `${index.albums.length.toLocaleString()} albums indexed` : 'Waiting for the index'}>
                 <SegmentedControl label="Album handling" options={folderOptions} value={folderLabels[settings.albumMode]} onChange={(value) => updateFolder('albumMode', value)} />
               </PreferenceRow>
               <PreferenceRow icon={<CalendarDays />} title="Date folders">
@@ -194,6 +221,7 @@ export default function PreferencesPage() {
           <Panel className="output-preview">
             <strong>Output preview</strong>
             <div className="preview-tree" tabIndex={0} aria-label="Output preview, scrollable">
+              {previewLoading ? <p className="empty-state">Building preview…</p> : null}
               {previewTree.map((item, index) => (
                 <div className="tree-line" key={`${item.name}-${index}`}>
                   <span className="tree-guides" aria-hidden="true">
@@ -206,8 +234,9 @@ export default function PreferencesPage() {
                   {item.tag ? <span className="tag">{item.tag}</span> : null}
                 </div>
               ))}
-              {!previewTree.length ? <p className="empty-state">Add and scan Takeout files to see a preview.</p> : null}
+              {!previewLoading && !previewTree.length ? <p className="empty-state">Add and scan Takeout files to see a preview.</p> : null}
             </div>
+            {previewError ? <p role="alert" className="form-error">{previewError}</p> : null}
             {preview.warnings.map((warning) => <p role="status" key={warning} className="form-error">{warning}</p>)}
           </Panel>
         </div>

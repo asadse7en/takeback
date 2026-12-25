@@ -32,6 +32,17 @@ pub struct ScanSourcesResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoutIndexSnapshot {
+    pub files: Vec<String>,
+    pub entries: Vec<IndexedEntry>,
+    pub albums: Vec<String>,
+    pub counts: Counts,
+    pub total_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanWarning {
     pub message: String,
@@ -167,42 +178,75 @@ impl Source for ZipSource {
     fn read_video_duration_seconds(&self, entry_path: &str) -> Result<Option<f64>, String> {
         let file = fs::File::open(&self.path)
             .map_err(|error| format!("open zip {}: {error}", self.path.display()))?;
+        let mut tail_file = file
+            .try_clone()
+            .map_err(|error| format!("clone zip {}: {error}", self.path.display()))?;
         let mut archive = ZipArchive::new(file)
             .map_err(|error| format!("read zip {}: {error}", self.path.display()))?;
-        let mut entry = archive
-            .by_name(entry_path)
-            .map_err(|error| format!("open video entry {entry_path}: {error}"))?;
-        let size = entry.size();
-        let data_start = entry.data_start();
-        let stored = entry.compression() == zip::CompressionMethod::Stored;
-        let mut head = Vec::new();
-        entry
-            .by_ref()
-            .take(crate::takeout::matcher::VIDEO_DURATION_PROBE_BYTES as u64)
-            .read_to_end(&mut head)
-            .map_err(|error| format!("read video header {entry_path}: {error}"))?;
-        drop(entry);
-        drop(archive);
-        if let Some(duration) = matcher::read_video_duration_seconds(&head[..])? {
-            return Ok(Some(duration));
-        }
-        if !stored || size <= matcher::VIDEO_DURATION_PROBE_BYTES as u64 {
-            return Ok(None);
-        }
-
-        let tail_len = size.min(matcher::VIDEO_DURATION_PROBE_BYTES as u64);
-        let tail_start = data_start
-            .checked_add(size - tail_len)
-            .ok_or_else(|| format!("video entry offset overflows: {entry_path}"))?;
-        let mut file = fs::File::open(&self.path)
-            .map_err(|error| format!("open zip {}: {error}", self.path.display()))?;
-        file.seek(SeekFrom::Start(tail_start))
-            .map_err(|error| format!("seek to video tail {entry_path}: {error}"))?;
-        let mut tail = vec![0; tail_len as usize];
-        file.read_exact(&mut tail)
-            .map_err(|error| format!("read video tail {entry_path}: {error}"))?;
-        matcher::read_video_duration_from_tail(&tail)
+        read_video_duration_from_zip(&mut archive, &mut tail_file, entry_path)
     }
+}
+
+fn read_video_duration_from_zip(
+    archive: &mut ZipArchive<fs::File>,
+    tail_file: &mut fs::File,
+    entry_path: &str,
+) -> Result<Option<f64>, String> {
+    let mut entry = archive
+        .by_name(entry_path)
+        .map_err(|error| format!("open video entry {entry_path}: {error}"))?;
+    let size = entry.size();
+    let data_start = entry.data_start();
+    let stored = entry.compression() == zip::CompressionMethod::Stored;
+    let mut head = Vec::new();
+    entry
+        .by_ref()
+        .take(crate::takeout::matcher::VIDEO_DURATION_PROBE_BYTES as u64)
+        .read_to_end(&mut head)
+        .map_err(|error| format!("read video header {entry_path}: {error}"))?;
+    drop(entry);
+    if let Some(duration) = matcher::read_video_duration_seconds(&head[..])? {
+        return Ok(Some(duration));
+    }
+    if !stored || size <= matcher::VIDEO_DURATION_PROBE_BYTES as u64 {
+        return Ok(None);
+    }
+
+    let tail_len = size.min(matcher::VIDEO_DURATION_PROBE_BYTES as u64);
+    let tail_start = data_start
+        .checked_add(size - tail_len)
+        .ok_or_else(|| format!("video entry offset overflows: {entry_path}"))?;
+    tail_file
+        .seek(SeekFrom::Start(tail_start))
+        .map_err(|error| format!("seek to video tail {entry_path}: {error}"))?;
+    let mut tail = vec![0; tail_len as usize];
+    tail_file
+        .read_exact(&mut tail)
+        .map_err(|error| format!("read video tail {entry_path}: {error}"))?;
+    matcher::read_video_duration_from_tail(&tail)
+}
+
+pub fn read_zip_video_duration_seconds_batch(
+    archive_path: &str,
+    entry_paths: &[String],
+) -> Result<HashMap<String, Option<f64>>, String> {
+    let path = Path::new(archive_path);
+    let file =
+        fs::File::open(path).map_err(|error| format!("open zip {}: {error}", path.display()))?;
+    let mut tail_file = file
+        .try_clone()
+        .map_err(|error| format!("clone zip {}: {error}", path.display()))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|error| format!("read zip {}: {error}", path.display()))?;
+    entry_paths
+        .iter()
+        .map(|entry_path| {
+            Ok((
+                entry_path.clone(),
+                read_video_duration_from_zip(&mut archive, &mut tail_file, entry_path)?,
+            ))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1497,6 +1541,33 @@ pub fn scan_result_from_index(
     })
 }
 
+pub fn snapshot_from_index(
+    paths: &[String],
+    index: &TempIndex,
+) -> Result<TakeoutIndexSnapshot, String> {
+    let scan = scan_result_from_index(paths, index)?;
+    let entries = index.entries()?;
+    let mut albums = entries
+        .iter()
+        .filter_map(|entry| entry.album.clone())
+        .collect::<Vec<_>>();
+    albums.sort_by_key(|album| album.to_lowercase());
+    albums.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    let total_bytes = entries
+        .iter()
+        .filter(|entry| matches!(entry.entry_type, EntryType::Photo | EntryType::Video))
+        .fold(0_u64, |total, entry| total.saturating_add(entry.size));
+
+    Ok(TakeoutIndexSnapshot {
+        files: scan.files,
+        entries,
+        albums,
+        counts: scan.counts,
+        total_bytes,
+        warnings: scan.warnings,
+    })
+}
+
 pub fn create_source(path: &Path) -> Result<Box<dyn Source>, String> {
     if path.is_dir() {
         return Ok(Box::new(FolderSource {
@@ -1610,6 +1681,66 @@ mod tests {
         assert_eq!(counts.photos, 2);
         assert_eq!(counts.videos, 1);
         assert_eq!(counts.live, 2);
+    }
+
+    #[test]
+    fn snapshot_keeps_entries_sidecar_matches_albums_and_exact_total_size() {
+        let index = TempIndex::new().expect("create index");
+        let metadata = serde_json::to_string(&crate::metadata::TakeoutMetadata {
+            title: Some("IMG_1.jpg".to_string()),
+            favorited: true,
+            ..Default::default()
+        })
+        .expect("serialize sidecar metadata");
+        index
+            .conn
+            .execute(
+                "INSERT INTO entries (
+                archive_path, path, entry_path, size, kind, album, trashed, archived,
+                embedded_motion_video, video_duration_seconds, metadata_json,
+                sidecar_archive_path, sidecar_path, sidecar_match
+            ) VALUES (?1, ?2, ?2, 123, 'photo', 'Trip', 0, 0, 0, NULL, NULL, ?1, ?3, 'exact')",
+                rusqlite::params![
+                    "takeout.zip",
+                    "Google Photos/Trip/IMG_1.jpg",
+                    "Google Photos/Trip/IMG_1.jpg.json"
+                ],
+            )
+            .expect("insert indexed photo");
+        index
+            .conn
+            .execute(
+                "INSERT INTO entries (
+                archive_path, path, entry_path, size, kind, album, trashed, archived,
+                embedded_motion_video, video_duration_seconds, metadata_json,
+                sidecar_archive_path, sidecar_path, sidecar_match
+            ) VALUES (?1, ?2, ?2, 50, 'jsonSidecar', 'Trip', 0, 0, 0, NULL, ?3, NULL, NULL, NULL)",
+                rusqlite::params!["takeout.zip", "Google Photos/Trip/IMG_1.jpg.json", metadata],
+            )
+            .expect("insert indexed sidecar");
+
+        let snapshot =
+            snapshot_from_index(&["takeout.zip".to_string()], &index).expect("build snapshot");
+        let photo = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.entry_type == EntryType::Photo)
+            .expect("photo entry");
+
+        assert_eq!(snapshot.total_bytes, 123);
+        assert_eq!(snapshot.albums, vec!["Trip"]);
+        assert_eq!(photo.sidecar_match.as_deref(), Some("exact"));
+        assert_eq!(
+            photo
+                .metadata
+                .as_ref()
+                .and_then(|fields| fields.title.as_deref()),
+            Some("IMG_1.jpg")
+        );
+        assert!(photo
+            .metadata
+            .as_ref()
+            .is_some_and(|fields| fields.favorited));
     }
 
     #[test]
@@ -2179,7 +2310,10 @@ mod tests {
         video.extend_from_slice(&moov);
 
         let stored_path = directory.path().join("stored.zip");
-        create_zip(&stored_path, &[("Photos/IMG_1.mov", &video)]);
+        create_zip(
+            &stored_path,
+            &[("Photos/IMG_1.mov", &video), ("Photos/IMG_2.mov", &video)],
+        );
         let deflated_path = directory.path().join("deflated.zip");
         let file = fs::File::create(&deflated_path).unwrap();
         let mut archive = zip::ZipWriter::new(file);
@@ -2196,11 +2330,23 @@ mod tests {
         create_tgz(&tgz_path, &[("Photos/IMG_1.mov", &video)]);
 
         assert_eq!(
-            ZipSource { path: stored_path }
-                .read_video_duration_seconds("Photos/IMG_1.mov")
-                .unwrap(),
+            ZipSource {
+                path: stored_path.clone()
+            }
+            .read_video_duration_seconds("Photos/IMG_1.mov")
+            .unwrap(),
             Some(2.5)
         );
+        let batch = read_zip_video_duration_seconds_batch(
+            stored_path.to_str().unwrap(),
+            &[
+                "Photos/IMG_1.mov".to_string(),
+                "Photos/IMG_2.mov".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(batch.get("Photos/IMG_1.mov"), Some(&Some(2.5)));
+        assert_eq!(batch.get("Photos/IMG_2.mov"), Some(&Some(2.5)));
         assert_eq!(
             ZipSource {
                 path: deflated_path
