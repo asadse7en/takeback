@@ -37,6 +37,9 @@ pub struct ScanProgress {
     pub entries_seen: u64,
     pub bytes_read: u64,
     pub total_bytes: u64,
+    pub photos_found: u64,
+    pub videos_found: u64,
+    pub live_photos_found: u64,
     pub stage: ScanStage,
     pub result: Option<ScanSourcesResult>,
     pub error: Option<String>,
@@ -47,6 +50,7 @@ pub struct ScanProgress {
 pub enum ScanStage {
     Preparing,
     Scanning,
+    Indexing,
     PreparingPreview,
     Done,
     Cancelled,

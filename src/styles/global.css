@@ -408,17 +408,6 @@
   height: 100%;
   border-radius: inherit;
   background: #E8892E;
-  transition: width 100ms linear;
-}
-
-.add-file__progress--indeterminate span {
-  width: 35%;
-  animation: add-file-progress-slide 1.2s ease-in-out infinite alternate;
-}
-
-@keyframes add-file-progress-slide {
-  from { transform: translateX(-100%); }
-  to { transform: translateX(285%); }
 }
 
 .add-file__detail {
@@ -1813,7 +1802,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .add-file__spinner,
-  .add-file__progress--indeterminate span,
   .progress-meter--indeterminate span {
     animation: none;
   }

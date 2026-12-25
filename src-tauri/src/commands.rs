@@ -232,11 +232,16 @@ fn scan_into_preview_state(
         )?;
         indexed_archives.insert(archive_index_key(path), true);
     }
+    progress.phase = crate::takeout::ScanProgressPhase::Indexing;
+    on_progress(progress.clone())?;
     index.rematch_sidecars()?;
     let mut entries = index.processing_entries()?;
     on_preparing_preview(&progress)?;
     hydrate_live_video_durations(&mut entries, &mut state.live_video_durations, cancelled)?;
     let result = crate::takeout::scan_result_from_index(&all_paths, index)?;
+    progress.photos_found = u64::from(result.counts.photos);
+    progress.videos_found = u64::from(result.counts.videos);
+    progress.live_photos_found = u64::from(result.counts.live);
     Ok((result, progress))
 }
 
@@ -336,7 +341,7 @@ pub async fn get_preview(
             return Ok(cached);
         }
 
-        let (index_version, entries, sample_sources) = {
+        let (index_version, entries, sample_sources, prefix_hashes) = {
             let read_started = Instant::now();
             let mut state = index_state.lock().map_err(|error| {
                 AppError::Other(format!("Preview index is unavailable: {error}"))
@@ -354,6 +359,7 @@ pub async fn get_preview(
                 .map(|entry| format!("{}::{}", entry.archive_path, entry.path))
                 .collect::<HashSet<_>>();
             let mut entries = index.processing_entries().map_err(AppError::Other)?;
+            let prefix_hashes = index.prefix_hashes().map_err(AppError::Other)?;
             let read_elapsed = read_started.elapsed();
             let durations_started = Instant::now();
             let duration_result =
@@ -364,10 +370,10 @@ pub async fn get_preview(
             );
             eprintln!("Takeback: preview reading entries took {read_elapsed:?}.");
             duration_result.map_err(AppError::Other)?;
-            (state.index_version, entries, sample_sources)
+            (state.index_version, entries, sample_sources, prefix_hashes)
         };
         let items_started = Instant::now();
-        let items_result = items_from_entries(entries, settings.time_zone);
+        let items_result = items_from_entries(entries, settings.time_zone, &prefix_hashes);
         eprintln!(
             "Takeback: preview items_from_entries took {:?}.",
             items_started.elapsed()
@@ -444,7 +450,7 @@ pub async fn start_processing(
         if _running_guard.is_cancelled() {
             return Ok(cancelled_processing_result());
         }
-        let (entries, all_entries, expanded_source_paths) = {
+        let (entries, all_entries, expanded_source_paths, prefix_hashes) = {
             let mut guard = index
                 .lock()
                 .map_err(|error| AppError::Other(format!("Source index is unavailable: {error}")))?;
@@ -455,6 +461,7 @@ pub async fn start_processing(
             };
             let mut entries = index.processing_entries().map_err(AppError::Other)?;
             let all_entries = index.entries().map_err(AppError::Other)?;
+            let prefix_hashes = index.prefix_hashes().map_err(AppError::Other)?;
             let source_paths = guard.source_paths.clone();
             hydrate_live_video_durations(&mut entries, &mut guard.live_video_durations, None)
                 .map_err(AppError::Other)?;
@@ -464,7 +471,7 @@ pub async fn start_processing(
                 entries.len(),
                 all_entries.len()
             );
-            (entries, all_entries, source_paths)
+            (entries, all_entries, source_paths, prefix_hashes)
         };
         if _running_guard.is_cancelled() {
             return Ok(cancelled_processing_result());
@@ -479,7 +486,8 @@ pub async fn start_processing(
             return Ok(cancelled_processing_result());
         }
         let input_locators = build_input_locators(&entries).map_err(AppError::Other)?;
-        let items = items_from_entries(entries, settings.time_zone).map_err(AppError::Other)?;
+        let items = items_from_entries(entries, settings.time_zone, &prefix_hashes)
+            .map_err(AppError::Other)?;
         if _running_guard.is_cancelled() {
             return Ok(cancelled_processing_result());
         }
@@ -788,6 +796,9 @@ pub fn start_scan(
         entries_seen: 0,
         bytes_read: 0,
         total_bytes: 0,
+        photos_found: 0,
+        videos_found: 0,
+        live_photos_found: 0,
         stage: crate::events::ScanStage::Preparing,
         result: None,
         error: None,
@@ -814,7 +825,17 @@ pub fn start_scan(
                     entries_seen: update.entries_seen,
                     bytes_read: update.bytes_read,
                     total_bytes: update.total_bytes,
-                    stage: crate::events::ScanStage::Scanning,
+                    photos_found: update.photos_found,
+                    videos_found: update.videos_found,
+                    live_photos_found: update.live_photos_found,
+                    stage: match update.phase {
+                        crate::takeout::ScanProgressPhase::Scanning => {
+                            crate::events::ScanStage::Scanning
+                        }
+                        crate::takeout::ScanProgressPhase::Indexing => {
+                            crate::events::ScanStage::Indexing
+                        }
+                    },
                     result: None,
                     error: None,
                 })
@@ -829,6 +850,9 @@ pub fn start_scan(
                     entries_seen: update.entries_seen,
                     bytes_read: update.bytes_read,
                     total_bytes: update.total_bytes,
+                    photos_found: update.photos_found,
+                    videos_found: update.videos_found,
+                    live_photos_found: update.live_photos_found,
                     stage: crate::events::ScanStage::PreparingPreview,
                     result: None,
                     error: None,
@@ -869,6 +893,9 @@ pub fn start_scan(
             entries_seen: terminal_progress.entries_seen,
             bytes_read: terminal_progress.bytes_read,
             total_bytes: terminal_progress.total_bytes,
+            photos_found: terminal_progress.photos_found,
+            videos_found: terminal_progress.videos_found,
+            live_photos_found: terminal_progress.live_photos_found,
             stage,
             result,
             error,
@@ -1069,6 +1096,7 @@ fn hydrate_live_video_durations(
 fn items_from_entries(
     entries: Vec<crate::archive::IndexedEntry>,
     time_zone: crate::settings::TimeZoneMode,
+    prefix_hashes: &HashMap<String, String>,
 ) -> std::result::Result<Vec<MediaItem>, String> {
     let computer_timezone = if time_zone == crate::settings::TimeZoneMode::Utc {
         None
@@ -1202,13 +1230,14 @@ fn items_from_entries(
             })
         })
         .collect::<std::result::Result<Vec<_>, String>>()?;
-    mark_duplicate_media(&mut items, &locations)?;
+    mark_duplicate_media(&mut items, &locations, prefix_hashes)?;
     Ok(items)
 }
 
 fn mark_duplicate_media(
     items: &mut [MediaItem],
     locations: &HashMap<String, (String, String, String)>,
+    prefix_hashes: &HashMap<String, String>,
 ) -> std::result::Result<(), String> {
     let mut candidates = HashMap::<(String, u64, Option<i64>), Vec<usize>>::new();
     for (index, item) in items.iter().enumerate() {
@@ -1229,7 +1258,6 @@ fn mark_duplicate_media(
             .push(index);
     }
 
-    let mut archive_sources = HashMap::<String, Box<dyn crate::takeout::Source>>::new();
     let mut duplicate_groups = Vec::<Vec<usize>>::new();
     for ((_, _, photo_taken_time), indices) in candidates {
         if indices.len() < 2 {
@@ -1242,20 +1270,16 @@ fn mark_duplicate_media(
 
         let mut by_prefix_hash = HashMap::<String, Vec<usize>>::new();
         for index in indices {
-            let location = locations.get(&items[index].source).ok_or_else(|| {
-                format!("source location is unavailable for {}", items[index].source)
+            let prefix_hash = prefix_hashes.get(&items[index].source).ok_or_else(|| {
+                format!(
+                    "indexed prefix hash is unavailable for {}",
+                    items[index].source
+                )
             })?;
-            if !archive_sources.contains_key(&location.0) {
-                archive_sources.insert(
-                    location.0.clone(),
-                    crate::takeout::create_source(Path::new(&location.0))?,
-                );
-            }
-            let source = archive_sources
-                .get(&location.0)
-                .ok_or_else(|| format!("source is unavailable for {}", location.0))?;
-            let prefix_hash = source.hash_entry_prefix(&location.1)?.to_hex().to_string();
-            by_prefix_hash.entry(prefix_hash).or_default().push(index);
+            by_prefix_hash
+                .entry(prefix_hash.clone())
+                .or_default()
+                .push(index);
         }
         duplicate_groups.extend(by_prefix_hash.into_values().filter(|group| group.len() > 1));
     }
@@ -1739,23 +1763,34 @@ mod tests {
             }),
         };
 
-        let local = items_from_entries(vec![entry.clone()], crate::settings::TimeZoneMode::Local)
-            .expect("resolve local time zone");
+        let local = items_from_entries(
+            vec![entry.clone()],
+            crate::settings::TimeZoneMode::Local,
+            &HashMap::new(),
+        )
+        .expect("resolve local time zone");
         assert_eq!(local[0].tz.as_deref(), Some("America/Los_Angeles"));
         assert_eq!(local[0].date.as_deref(), Some("2023-11-14"));
         assert_eq!(local[0].time.as_deref(), Some("141320"));
 
-        let utc = items_from_entries(vec![entry.clone()], crate::settings::TimeZoneMode::Utc)
-            .expect("resolve UTC time zone");
+        let utc = items_from_entries(
+            vec![entry.clone()],
+            crate::settings::TimeZoneMode::Utc,
+            &HashMap::new(),
+        )
+        .expect("resolve UTC time zone");
         assert_eq!(utc[0].tz.as_deref(), Some("UTC"));
         assert_eq!(utc[0].date.as_deref(), Some("2023-11-14"));
         assert_eq!(utc[0].time.as_deref(), Some("221320"));
 
         let computer_timezone =
             crate::metadata::computer_timezone_name().expect("resolve computer time zone");
-        let computer =
-            items_from_entries(vec![entry.clone()], crate::settings::TimeZoneMode::Computer)
-                .expect("use computer time zone");
+        let computer = items_from_entries(
+            vec![entry.clone()],
+            crate::settings::TimeZoneMode::Computer,
+            &HashMap::new(),
+        )
+        .expect("use computer time zone");
         assert_eq!(computer[0].tz.as_deref(), Some(computer_timezone.as_str()));
 
         let mut no_gps_entry = entry;
@@ -1763,9 +1798,12 @@ mod tests {
         no_gps_entry.entry_path = no_gps_entry.path.clone();
         no_gps_entry.metadata.as_mut().unwrap().latitude = None;
         no_gps_entry.metadata.as_mut().unwrap().longitude = None;
-        let local_fallback =
-            items_from_entries(vec![no_gps_entry], crate::settings::TimeZoneMode::Local)
-                .expect("fall back to computer time zone without GPS");
+        let local_fallback = items_from_entries(
+            vec![no_gps_entry],
+            crate::settings::TimeZoneMode::Local,
+            &HashMap::new(),
+        )
+        .expect("fall back to computer time zone without GPS");
         assert_eq!(
             local_fallback[0].tz.as_deref(),
             Some(computer_timezone.as_str())
@@ -2060,8 +2098,12 @@ mod tests {
         let entries = index
             .processing_entries()
             .expect("read processable entries");
-        let items = items_from_entries(entries.clone(), crate::settings::TimeZoneMode::Utc)
-            .expect("create media items");
+        let items = items_from_entries(
+            entries.clone(),
+            crate::settings::TimeZoneMode::Utc,
+            &index.prefix_hashes().expect("read stored prefix hashes"),
+        )
+        .expect("create media items");
         assert_eq!(items.len(), 3);
         let locators = build_input_locators(&entries).expect("build archive locators");
         let settings = Settings::default();
@@ -2163,8 +2205,13 @@ mod tests {
         let entries = index
             .processing_entries()
             .expect("read processable entries");
-        let items = items_from_entries(entries, crate::settings::TimeZoneMode::Utc)
-            .expect("detect duplicates");
+        fs::remove_dir_all(&archive_path).expect("remove source before duplicate matching");
+        let items = items_from_entries(
+            entries,
+            crate::settings::TimeZoneMode::Utc,
+            &index.prefix_hashes().expect("read stored prefix hashes"),
+        )
+        .expect("detect duplicates");
         let canonical = items
             .iter()
             .find(|item| item.source.ends_with("Photos from 2021/IMG_0001.jpg"))
@@ -2290,8 +2337,12 @@ mod tests {
         let (_, index) = crate::takeout::scan_paths_with_index(std::slice::from_ref(&source_path))
             .expect("index sample Takeout");
         let entries = index.media_entries().expect("read indexed media");
-        let items = items_from_entries(entries.clone(), crate::settings::TimeZoneMode::Utc)
-            .expect("create media items");
+        let items = items_from_entries(
+            entries.clone(),
+            crate::settings::TimeZoneMode::Utc,
+            &index.prefix_hashes().expect("read stored prefix hashes"),
+        )
+        .expect("create media items");
         let locators = build_input_locators(&entries).expect("build archive locators");
         let mut settings = Settings::default();
         settings.delete_archives_after = true;

@@ -69,7 +69,10 @@ export type ScanProgress = {
   entriesSeen: number;
   bytesRead: number;
   totalBytes: number;
-  stage: 'preparing' | 'scanning' | 'preparingPreview' | 'done' | 'cancelled' | 'error';
+  photosFound: number;
+  videosFound: number;
+  livePhotosFound: number;
+  stage: 'preparing' | 'scanning' | 'indexing' | 'preparingPreview' | 'done' | 'cancelled' | 'error';
   result: ScanSourcesResult | null;
   error: string | null;
 };

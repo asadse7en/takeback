@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -56,6 +57,17 @@ pub struct ScanProgressUpdate {
     pub entries_seen: u64,
     pub bytes_read: u64,
     pub total_bytes: u64,
+    pub photos_found: u64,
+    pub videos_found: u64,
+    pub live_photos_found: u64,
+    pub phase: ScanProgressPhase,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScanProgressPhase {
+    #[default]
+    Scanning,
+    Indexing,
 }
 
 pub const SCAN_CANCELLED_ERROR: &str = "Scan cancelled.";
@@ -67,6 +79,17 @@ pub trait Source: Send + Sync {
         cancelled: Option<&AtomicBool>,
         on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
     ) -> Result<(), String>;
+
+    fn visit_entries_with_archive_progress(
+        &self,
+        visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
+        cancelled: Option<&AtomicBool>,
+        on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+        _on_bytes_read: &mut dyn FnMut(u64) -> Result<(), String>,
+        _on_entries_seen: &mut dyn FnMut(u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit_entries(visitor, cancelled, on_invalid_path)
+    }
 
     fn copy_entry_to(&self, entry_path: &str, output: &mut dyn Write) -> Result<u64, String>;
 
@@ -112,26 +135,26 @@ impl ZipSource {
         u64::try_from(archive.len())
             .map_err(|_| format!("zip {} has too many entries", self.path.display()))
     }
-}
 
-impl Source for ZipSource {
-    fn visit_entries(
+    fn visit_entries_with_progress_inner(
         &self,
         visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
         cancelled: Option<&AtomicBool>,
         on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+        on_entries_seen: &mut dyn FnMut(u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let file = fs::File::open(&self.path)
-            .map_err(|e| format!("open zip {}: {e}", self.path.display()))?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| format!("read zip {}: {e}", self.path.display()))?;
+            .map_err(|error| format!("open zip {}: {error}", self.path.display()))?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|error| format!("read zip {}: {error}", self.path.display()))?;
 
         for idx in 0..archive.len() {
             check_scan_cancelled(cancelled)?;
             let mut entry = archive
                 .by_index(idx)
-                .map_err(|e| format!("read zip entry {}: {e}", self.path.display()))?;
+                .map_err(|error| format!("read zip entry {}: {error}", self.path.display()))?;
             if entry.is_dir() {
+                on_entries_seen(u64::try_from(idx + 1).unwrap_or(u64::MAX))?;
                 continue;
             }
             let entry_path = entry.name().to_string();
@@ -139,6 +162,7 @@ impl Source for ZipSource {
                 Ok(path) => path,
                 Err(error) => {
                     on_invalid_path(&entry_path, &error)?;
+                    on_entries_seen(u64::try_from(idx + 1).unwrap_or(u64::MAX))?;
                     continue;
                 }
             };
@@ -149,8 +173,31 @@ impl Source for ZipSource {
                 size: entry.size(),
             };
             visitor(&metadata, &mut entry)?;
+            on_entries_seen(u64::try_from(idx + 1).unwrap_or(u64::MAX))?;
         }
         Ok(())
+    }
+}
+
+impl Source for ZipSource {
+    fn visit_entries(
+        &self,
+        visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
+        cancelled: Option<&AtomicBool>,
+        on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit_entries_with_progress_inner(visitor, cancelled, on_invalid_path, &mut |_| Ok(()))
+    }
+
+    fn visit_entries_with_archive_progress(
+        &self,
+        visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
+        cancelled: Option<&AtomicBool>,
+        on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+        _on_bytes_read: &mut dyn FnMut(u64) -> Result<(), String>,
+        on_entries_seen: &mut dyn FnMut(u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit_entries_with_progress_inner(visitor, cancelled, on_invalid_path, on_entries_seen)
     }
 
     fn copy_entry_to(&self, entry_path: &str, output: &mut dyn Write) -> Result<u64, String> {
@@ -254,30 +301,37 @@ pub struct TgzSource {
     pub path: PathBuf,
 }
 
-impl Source for TgzSource {
-    fn visit_entries(
+impl TgzSource {
+    fn visit_entries_with_progress_inner(
         &self,
         visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
         cancelled: Option<&AtomicBool>,
         on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+        on_bytes_read: &mut dyn FnMut(u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let file = fs::File::open(&self.path)
-            .map_err(|e| format!("open tgz {}: {e}", self.path.display()))?;
-        let decoder = GzDecoder::new(file);
+            .map_err(|error| format!("open tgz {}: {error}", self.path.display()))?;
+        let reader = ArchiveProgressReader {
+            inner: file,
+            bytes_read: 0,
+            cancelled,
+            on_bytes_read,
+        };
+        let decoder = GzDecoder::new(reader);
         let mut archive = Archive::new(decoder);
 
         for entry in archive
             .entries()
-            .map_err(|e| format!("read tgz {}: {e}", self.path.display()))?
+            .map_err(|error| format!("read tgz {}: {error}", self.path.display()))?
         {
             check_scan_cancelled(cancelled)?;
-            let mut file =
-                entry.map_err(|e| format!("read tgz entry {}: {e}", self.path.display()))?;
+            let mut file = entry
+                .map_err(|error| format!("read tgz entry {}: {error}", self.path.display()))?;
             if !file.header().entry_type().is_file() {
                 continue;
             }
             let entry_path = std::str::from_utf8(file.path_bytes().as_ref())
-                .map_err(|e| format!("tgz entry path is not valid UTF-8: {e}"))?
+                .map_err(|error| format!("tgz entry path is not valid UTF-8: {error}"))?
                 .to_string();
             let path = match normalize_archive_entry_path(&entry_path) {
                 Ok(path) => path,
@@ -295,6 +349,57 @@ impl Source for TgzSource {
             visitor(&metadata, &mut file)?;
         }
         Ok(())
+    }
+}
+
+struct ArchiveProgressReader<'a> {
+    inner: fs::File,
+    bytes_read: u64,
+    cancelled: Option<&'a AtomicBool>,
+    on_bytes_read: &'a mut dyn FnMut(u64) -> Result<(), String>,
+}
+
+impl Read for ArchiveProgressReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+        let count = self.inner.read(buffer)?;
+        if count > 0 {
+            self.bytes_read = self.bytes_read.saturating_add(count as u64);
+            (self.on_bytes_read)(self.bytes_read).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("could not report archive progress: {error}"),
+                )
+            })?;
+        }
+        Ok(count)
+    }
+}
+
+impl Source for TgzSource {
+    fn visit_entries(
+        &self,
+        visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
+        cancelled: Option<&AtomicBool>,
+        on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit_entries_with_progress_inner(visitor, cancelled, on_invalid_path, &mut |_| Ok(()))
+    }
+
+    fn visit_entries_with_archive_progress(
+        &self,
+        visitor: &mut dyn FnMut(&SourceEntry, &mut dyn Read) -> Result<(), String>,
+        cancelled: Option<&AtomicBool>,
+        on_invalid_path: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+        on_bytes_read: &mut dyn FnMut(u64) -> Result<(), String>,
+        _on_entries_seen: &mut dyn FnMut(u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit_entries_with_progress_inner(visitor, cancelled, on_invalid_path, on_bytes_read)
     }
 
     fn copy_entry_to(&self, entry_path: &str, output: &mut dyn Write) -> Result<u64, String> {
@@ -461,13 +566,14 @@ impl Source for FolderSource {
     }
 }
 
+const HASH_PREFIX_BYTES: usize = 64 * 1024;
+
 fn hash_prefix(reader: &mut dyn Read) -> io::Result<blake3::Hash> {
-    const PREFIX_BYTES: usize = 64 * 1024;
     let mut hasher = blake3::Hasher::new();
     let mut read_bytes = 0;
     let mut buffer = [0; 8 * 1024];
-    while read_bytes < PREFIX_BYTES {
-        let requested = buffer.len().min(PREFIX_BYTES - read_bytes);
+    while read_bytes < HASH_PREFIX_BYTES {
+        let requested = buffer.len().min(HASH_PREFIX_BYTES - read_bytes);
         let count = reader.read(&mut buffer[..requested])?;
         if count == 0 {
             break;
@@ -476,6 +582,36 @@ fn hash_prefix(reader: &mut dyn Read) -> io::Result<blake3::Hash> {
         read_bytes += count;
     }
     Ok(hasher.finalize())
+}
+
+struct PrefixHashReader<'reader, 'cancelled> {
+    inner: &'reader mut CountingReader<'cancelled>,
+    hasher: blake3::Hasher,
+    hashed_bytes: usize,
+}
+
+impl<'reader, 'cancelled> PrefixHashReader<'reader, 'cancelled> {
+    fn new(inner: &'reader mut CountingReader<'cancelled>) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            hashed_bytes: 0,
+        }
+    }
+
+    fn prefix_hash(&self) -> blake3::Hash {
+        self.hasher.finalize()
+    }
+}
+
+impl Read for PrefixHashReader<'_, '_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        let hash_count = count.min(HASH_PREFIX_BYTES.saturating_sub(self.hashed_bytes));
+        self.hasher.update(&buffer[..hash_count]);
+        self.hashed_bytes += hash_count;
+        Ok(count)
+    }
 }
 
 #[derive(Debug)]
@@ -512,6 +648,7 @@ impl TempIndex {
                 archived INTEGER NOT NULL,
                 embedded_motion_video INTEGER NOT NULL,
                 video_duration_seconds REAL,
+                prefix_hash TEXT,
                 metadata_json TEXT,
                 sidecar_archive_path TEXT,
                 sidecar_path TEXT,
@@ -695,6 +832,33 @@ impl TempIndex {
 
     pub fn preview_entries(&self, limit: usize) -> Result<Vec<IndexedEntry>, String> {
         self.entries_limited(Some(limit), EntryFilter::Processable)
+    }
+
+    pub fn prefix_hashes(&self) -> Result<HashMap<String, String>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT archive_path, path, prefix_hash
+                 FROM entries
+                 WHERE prefix_hash IS NOT NULL",
+            )
+            .map_err(|error| format!("prepare indexed prefix hashes: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| format!("query indexed prefix hashes: {error}"))?;
+        let mut hashes = HashMap::new();
+        for row in rows {
+            let (archive_path, path, prefix_hash) =
+                row.map_err(|error| format!("read indexed prefix hash: {error}"))?;
+            hashes.insert(format!("{archive_path}::{path}"), prefix_hash);
+        }
+        Ok(hashes)
     }
 
     fn entries_limited(
@@ -901,6 +1065,7 @@ impl<'a> IndexInsertBatch<'a> {
         trashed: bool,
         archived: bool,
         embedded_motion_video: bool,
+        prefix_hash: Option<String>,
         metadata: Option<&crate::metadata::TakeoutMetadata>,
     ) -> Result<(), String> {
         let size = i64::try_from(entry.size)
@@ -913,8 +1078,8 @@ impl<'a> IndexInsertBatch<'a> {
             .prepare_cached(
                 "INSERT OR REPLACE INTO entries (
                     archive_path, path, entry_path, size, kind, album, trashed, archived,
-                    embedded_motion_video, video_duration_seconds, metadata_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                    embedded_motion_video, video_duration_seconds, prefix_hash, metadata_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
             )
             .map_err(|error| format!("prepare archive index insert: {error}"))?;
         statement
@@ -928,6 +1093,7 @@ impl<'a> IndexInsertBatch<'a> {
                 trashed,
                 archived,
                 embedded_motion_video,
+                prefix_hash,
                 metadata
                     .map(serde_json::to_string)
                     .transpose()
@@ -1031,60 +1197,178 @@ pub fn index_archive_into(
     progress.archive_count = archive_count;
     progress.current_archive.clone_from(&archive_path);
     progress.total_bytes = total_bytes;
+    progress.phase = ScanProgressPhase::Scanning;
     emit_scan_progress(on_progress, last_progress, progress)?;
     let mut insert_batch = IndexInsertBatch::new(&index.conn)?;
-    let invalid_paths_seen = std::cell::Cell::new(0u64);
+    let is_tgz = archive_path.to_ascii_lowercase().ends_with(".tgz")
+        || archive_path.to_ascii_lowercase().ends_with(".tar.gz");
+    let is_zip = archive_path.to_ascii_lowercase().ends_with(".zip");
+    let archive_bytes_base = progress.bytes_read;
+    let archive_entries_base = progress.entries_seen;
+    let live_candidates = RefCell::new(HashMap::<String, (u64, u64)>::new());
+    let visit_result = {
+        let progress_state = RefCell::new(progress.clone());
+        let last_progress_state = RefCell::new(*last_progress);
+        let on_progress_state = RefCell::new(on_progress);
+        let emit_progress = RefCell::new(|| {
+            let mut last_progress = last_progress_state.borrow_mut();
+            if last_progress.elapsed() >= Duration::from_millis(500) {
+                let update = progress_state.borrow().clone();
+                on_progress_state.borrow_mut()(update)?;
+                *last_progress = Instant::now();
+            }
+            Ok::<(), String>(())
+        });
 
-    let visit_result = source.visit_entries(
-        &mut |entry, reader| {
-            check_scan_cancelled(cancelled)?;
-            let mut reader = CountingReader::new(reader, cancelled);
-            let metadata = if entry.entry_type == EntryType::JsonSidecar {
-                match crate::metadata::TakeoutMetadata::from_reader(&mut reader) {
-                    Ok(metadata) => Some(metadata),
-                    Err(error) => {
-                        check_scan_cancelled(cancelled)?;
-                        index.record_skipped_entry(&archive_path, &entry.entry_path, &error)?;
-                        progress.entries_seen = progress.entries_seen.saturating_add(1);
-                        progress.bytes_read =
-                            progress.bytes_read.saturating_add(reader.bytes_read());
-                        emit_scan_progress(on_progress, last_progress, progress)?;
-                        return Ok(());
+        let visit_result = source.visit_entries_with_archive_progress(
+            &mut |entry, source_reader| {
+                check_scan_cancelled(cancelled)?;
+                let mut reader = CountingReader::new(source_reader, cancelled);
+                let metadata = if entry.entry_type == EntryType::JsonSidecar {
+                    match crate::metadata::TakeoutMetadata::from_reader(&mut reader) {
+                        Ok(metadata) => Some(metadata),
+                        Err(error) => {
+                            check_scan_cancelled(cancelled)?;
+                            index.record_skipped_entry(&archive_path, &entry.entry_path, &error)?;
+                            let mut progress = progress_state.borrow_mut();
+                            if !is_zip {
+                                progress.entries_seen = progress.entries_seen.saturating_add(1);
+                            }
+                            if !is_tgz {
+                                progress.bytes_read =
+                                    progress.bytes_read.saturating_add(reader.bytes_read());
+                            }
+                            drop(progress);
+                            emit_progress.borrow_mut()()?;
+                            return Ok(());
+                        }
                     }
+                } else {
+                    None
+                };
+                let (embedded_motion_video, prefix_hash) =
+                    if matches!(entry.entry_type, EntryType::Photo | EntryType::Video) {
+                        if matcher::is_android_motion_photo_path(&entry.path) {
+                            let mut hashing_reader = PrefixHashReader::new(&mut reader);
+                            let embedded =
+                                matcher::has_motion_photo_xmp_markers(&mut hashing_reader)?;
+                            (
+                                embedded,
+                                Some(hashing_reader.prefix_hash().to_hex().to_string()),
+                            )
+                        } else {
+                            let prefix_hash = hash_prefix(&mut reader)
+                                .map_err(|error| {
+                                    format!(
+                                        "hash indexed entry prefix {}: {error}",
+                                        entry.entry_path
+                                    )
+                                })?
+                                .to_hex()
+                                .to_string();
+                            (false, Some(prefix_hash))
+                        }
+                    } else {
+                        (false, None)
+                    };
+                let entry_bytes_read = reader.bytes_read();
+                let live_delta = if embedded_motion_video {
+                    1
+                } else if matches!(entry.entry_type, EntryType::Photo | EntryType::Video)
+                    && !matcher::is_android_motion_photo_path(&entry.path)
+                {
+                    let (parent, base) =
+                        matcher::live_path_key(&format!("{archive_path}::{}", entry.path));
+                    let mut candidates = live_candidates.borrow_mut();
+                    let candidate = candidates.entry(format!("{parent}/{base}")).or_default();
+                    let matched_before = candidate.0 == 1 && candidate.1 == 1;
+                    match entry.entry_type {
+                        EntryType::Photo => candidate.0 = candidate.0.saturating_add(1),
+                        EntryType::Video => candidate.1 = candidate.1.saturating_add(1),
+                        _ => {}
+                    }
+                    let matched_after = candidate.0 == 1 && candidate.1 == 1;
+                    if matched_after == matched_before {
+                        0
+                    } else if matched_after {
+                        1
+                    } else {
+                        -1
+                    }
+                } else {
+                    0
+                };
+                let (album, trashed, archived) = classify_entry_path(&entry.path);
+                insert_batch.insert(
+                    &archive_path,
+                    entry,
+                    album.as_deref(),
+                    trashed,
+                    archived,
+                    embedded_motion_video,
+                    prefix_hash,
+                    metadata.as_ref(),
+                )?;
+                let mut progress = progress_state.borrow_mut();
+                if !is_zip {
+                    progress.entries_seen = progress.entries_seen.saturating_add(1);
                 }
-            } else {
-                None
-            };
-            let embedded_motion_video = if matcher::is_android_motion_photo_path(&entry.path) {
-                matcher::has_motion_photo_xmp_markers(&mut reader)?
-            } else {
-                false
-            };
-            let entry_bytes_read = reader.bytes_read();
-            let (album, trashed, archived) = classify_entry_path(&entry.path);
-            insert_batch.insert(
-                &archive_path,
-                entry,
-                album.as_deref(),
-                trashed,
-                archived,
-                embedded_motion_video,
-                metadata.as_ref(),
-            )?;
-            progress.entries_seen = progress.entries_seen.saturating_add(1);
-            progress.bytes_read = progress.bytes_read.saturating_add(entry_bytes_read);
-            emit_scan_progress(on_progress, last_progress, progress)?;
-            Ok(())
-        },
-        cancelled,
-        &mut |entry_path, error| {
-            invalid_paths_seen.set(invalid_paths_seen.get().saturating_add(1));
-            index.record_skipped_entry(&archive_path, entry_path, error)
-        },
-    );
-    progress.entries_seen = progress
-        .entries_seen
-        .saturating_add(invalid_paths_seen.get());
+                if !is_tgz {
+                    progress.bytes_read = progress.bytes_read.saturating_add(entry_bytes_read);
+                }
+                match entry.entry_type {
+                    EntryType::Photo => {
+                        progress.photos_found = progress.photos_found.saturating_add(1);
+                    }
+                    EntryType::Video => {
+                        progress.videos_found = progress.videos_found.saturating_add(1);
+                    }
+                    _ => {}
+                }
+                if live_delta > 0 {
+                    progress.live_photos_found =
+                        progress.live_photos_found.saturating_add(live_delta as u64);
+                } else if live_delta < 0 {
+                    progress.live_photos_found = progress
+                        .live_photos_found
+                        .saturating_sub((-live_delta) as u64);
+                }
+                drop(progress);
+                emit_progress.borrow_mut()()?;
+                Ok(())
+            },
+            cancelled,
+            &mut |entry_path, error| {
+                index.record_skipped_entry(&archive_path, entry_path, error)?;
+                let mut progress = progress_state.borrow_mut();
+                progress.entries_seen = progress.entries_seen.saturating_add(1);
+                drop(progress);
+                emit_progress.borrow_mut()()
+            },
+            &mut |bytes_read| {
+                if is_tgz {
+                    let mut progress = progress_state.borrow_mut();
+                    progress.bytes_read = archive_bytes_base.saturating_add(bytes_read);
+                    drop(progress);
+                    emit_progress.borrow_mut()()?;
+                }
+                Ok(())
+            },
+            &mut |entries_seen| {
+                if is_zip {
+                    let mut progress = progress_state.borrow_mut();
+                    progress.entries_seen = archive_entries_base.saturating_add(entries_seen);
+                    drop(progress);
+                    emit_progress.borrow_mut()()?;
+                }
+                Ok(())
+            },
+        );
+        drop(emit_progress);
+        *progress = progress_state.into_inner();
+        *last_progress = last_progress_state.into_inner();
+        visit_result
+    };
     if let Err(error) = visit_result {
         drop(insert_batch);
         return match index.remove_archive(&archive_path) {
@@ -1111,7 +1395,7 @@ fn emit_scan_progress(
     last_progress: &mut Instant,
     progress: &ScanProgressUpdate,
 ) -> Result<(), String> {
-    if last_progress.elapsed() >= Duration::from_millis(250) {
+    if last_progress.elapsed() >= Duration::from_millis(500) {
         on_progress(progress.clone())?;
         *last_progress = Instant::now();
     }
@@ -2232,6 +2516,15 @@ mod tests {
             .find(|entry| entry.path.ends_with("IMG_1.MP.jpg"))
             .unwrap();
         assert!(motion.embedded_motion_video);
+        let motion_hash = blake3::hash(motion_photo).to_hex().to_string();
+        assert_eq!(
+            index.prefix_hashes().unwrap().get(&format!(
+                "{}::{}",
+                archive_path.display(),
+                motion.path
+            )),
+            Some(&motion_hash)
+        );
         let video = entries
             .iter()
             .find(|entry| entry.path.ends_with("IMG_2.mov"))
@@ -2281,12 +2574,126 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(progress.bytes_read, 256 * 1024);
+        assert_eq!(progress.bytes_read, 384 * 1024);
         assert!(index
             .media_entries()
             .unwrap()
             .iter()
             .any(|entry| entry.embedded_motion_video));
+    }
+
+    #[test]
+    fn indexing_stores_matching_prefix_hashes_and_reports_tgz_bytes() {
+        let directory = tempdir().unwrap();
+        let zip_path = directory.path().join("photos.zip");
+        let tgz_path = directory.path().join("photos.tgz");
+        let bytes = b"same photo prefix";
+        create_zip(&zip_path, &[("Photos/zip.jpg", bytes)]);
+        create_tgz(&tgz_path, &[("Photos/tgz.jpg", bytes)]);
+
+        let zip_index = index_sources(&[zip_path.to_string_lossy().to_string()]).unwrap();
+        let zip_hashes = zip_index.prefix_hashes().unwrap();
+        assert_eq!(
+            zip_hashes.get(&format!("{}::Photos/zip.jpg", zip_path.display())),
+            Some(
+                &ZipSource {
+                    path: zip_path.clone(),
+                }
+                .hash_entry_prefix("Photos/zip.jpg")
+                .unwrap()
+                .to_hex()
+                .to_string()
+            )
+        );
+
+        let archive_size = fs::metadata(&tgz_path).unwrap().len();
+        let tgz_source = TgzSource {
+            path: tgz_path.clone(),
+        };
+        let index = TempIndex::new().unwrap();
+        let mut progress = ScanProgressUpdate::default();
+        let mut last_progress = Instant::now() - Duration::from_secs(1);
+        index_archive_into(
+            &index,
+            &tgz_path.to_string_lossy(),
+            1,
+            1,
+            archive_size,
+            &mut progress,
+            &mut last_progress,
+            None,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(progress.bytes_read > 0);
+        assert!(progress.bytes_read <= archive_size);
+
+        let mut reported_bytes = Vec::new();
+        tgz_source
+            .visit_entries_with_archive_progress(
+                &mut |_, _| Ok(()),
+                None,
+                &mut |_, _| Ok(()),
+                &mut |bytes_read| {
+                    reported_bytes.push(bytes_read);
+                    Ok(())
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert!(reported_bytes.iter().any(|bytes_read| *bytes_read > 0));
+
+        let tgz_hashes = index.prefix_hashes().unwrap();
+        assert_eq!(
+            tgz_hashes.get(&format!("{}::Photos/tgz.jpg", tgz_path.display())),
+            Some(
+                &tgz_source
+                    .hash_entry_prefix("Photos/tgz.jpg")
+                    .unwrap()
+                    .to_hex()
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn zip_scan_progress_counts_directory_entries() {
+        let directory = tempdir().unwrap();
+        let archive_path = directory.path().join("with-directory.zip");
+        let file = fs::File::create(&archive_path).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        archive
+            .add_directory("Photos/", zip::write::FileOptions::default())
+            .unwrap();
+        archive
+            .start_file("Photos/photo.jpg", zip::write::FileOptions::default())
+            .unwrap();
+        archive.write_all(b"photo").unwrap();
+        archive
+            .start_file("Photos/photo.mov", zip::write::FileOptions::default())
+            .unwrap();
+        archive.write_all(b"video").unwrap();
+        archive.finish().unwrap();
+
+        let mut progress = ScanProgressUpdate::default();
+        let mut last_progress = Instant::now();
+        let mut on_progress = |_| Ok(());
+        let index = TempIndex::new().unwrap();
+        index_archive_into(
+            &index,
+            &archive_path.to_string_lossy(),
+            1,
+            1,
+            0,
+            &mut progress,
+            &mut last_progress,
+            None,
+            &mut on_progress,
+        )
+        .unwrap();
+
+        assert_eq!(progress.entries_seen, 3);
+        assert_eq!(progress.live_photos_found, 1);
     }
 
     #[test]
@@ -2379,7 +2786,7 @@ mod tests {
                 entry_type: EntryType::Photo,
             };
             batch
-                .insert("archive.zip", &entry, None, false, false, false, None)
+                .insert("archive.zip", &entry, None, false, false, false, None, None)
                 .unwrap();
         }
 

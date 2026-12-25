@@ -14,9 +14,16 @@ function formatSize(bytes: number) {
 }
 
 function progressPercent(file: TakeoutFile) {
-  return file.itemsTotalKnown && file.itemsTotal
-    ? Math.min(100, Math.floor((file.itemsRead / file.itemsTotal) * 100))
-    : 0;
+  return file.progressPercent;
+}
+
+function isTgzFile(file: TakeoutFile) {
+  const path = file.path.toLowerCase();
+  return path.endsWith('.tgz') || path.endsWith('.tar.gz');
+}
+
+function formatProgressSize(bytes: number) {
+  return `${(bytes / 1_000_000).toFixed(0)} MB`;
 }
 
 function indexedCount(files: TakeoutFile[]) {
@@ -40,7 +47,9 @@ function stateLabel(file: TakeoutFile) {
   if (file.status === 'indexing') return (
     <span className="add-file__status add-file__status--indexing">
       <span className="add-file__spinner" aria-hidden="true" />
-      {file.preparingPreview ? 'Preparing preview…' : `Indexing${file.itemsTotalKnown ? ` ${progressPercent(file)}%` : ''}`}
+      {file.progressStep === 'Preparing preview'
+        ? `Preparing preview… ${progressPercent(file)}%`
+        : `${file.progressStep || 'Reading archive'} ${progressPercent(file)}%`}
     </span>
   );
   if (file.status === 'failed') return null;
@@ -69,18 +78,21 @@ const FileRow = memo(function FileRow({ file }: { file: TakeoutFile }) {
         {file.status === 'indexing' ? (
           <>
             <div
-              className={`add-file__progress${file.itemsTotalKnown ? '' : ' add-file__progress--indeterminate'}`}
+              className="add-file__progress"
               role="progressbar"
-              aria-label={`Indexing ${file.name}`}
-              aria-valuenow={file.itemsTotalKnown ? percent : undefined}
+              aria-label={`${file.progressStep || 'Reading archive'} ${file.name}`}
+              aria-valuenow={percent}
               aria-valuemin={0}
               aria-valuemax={100}
             >
-              <span style={file.itemsTotalKnown ? { width: `${percent}%` } : undefined} />
+              <span style={{ width: `${percent}%` }} />
             </div>
             <span className="add-file__detail">
-              Reading {file.itemsRead.toLocaleString()}
-              {file.itemsTotalKnown ? ` of ${file.itemsTotal.toLocaleString()}` : ''} items
+              {file.progressStep === 'Reading archive'
+                ? isTgzFile(file)
+                  ? `${formatProgressSize(file.bytesRead)} of ${formatProgressSize(file.sizeBytes)} read`
+                  : `Reading ${file.itemsRead.toLocaleString()}${file.itemsTotalKnown ? ` of ${file.itemsTotal.toLocaleString()}` : ''} entries`
+                : file.progressStep}
               {file.currentPath ? ` · ${file.currentPath}` : ''}
             </span>
           </>

@@ -23,6 +23,9 @@ export type TakeoutFile = {
   itemsRead: number;
   itemsTotal: number;
   itemsTotalKnown: boolean;
+  bytesRead: number;
+  progressPercent: number;
+  progressStep: string;
   currentPath: string;
   preparingPreview?: boolean;
   error?: string;
@@ -100,6 +103,33 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isTgzFile(file: TakeoutFile) {
+  const path = file.path.toLowerCase();
+  return path.endsWith('.tgz') || path.endsWith('.tar.gz');
+}
+
+function scanProgressPercent(file: TakeoutFile, progress: ScanProgress) {
+  if (progress.stage === 'indexing') return 90;
+  if (progress.stage === 'preparingPreview') return 95;
+  if (progress.stage === 'done') return 98;
+  if (progress.stage !== 'scanning') return file.progressPercent;
+
+  const fraction = isTgzFile(file)
+    ? progress.totalBytes > 0
+      ? progress.bytesRead / progress.totalBytes
+      : 0
+    : file.itemsTotalKnown && file.itemsTotal > 0
+      ? progress.entriesSeen / file.itemsTotal
+      : 0;
+  return Math.floor(Math.max(0, Math.min(1, fraction)) * 90);
+}
+
+function scanProgressStep(stage: ScanProgress['stage']) {
+  if (stage === 'indexing') return 'Indexing';
+  if (stage === 'preparingPreview' || stage === 'done') return 'Preparing preview';
+  return 'Reading archive';
+}
+
 async function currentSettings() {
   const store = useSettingsStore.getState();
   if (store.settings) return store.settings;
@@ -120,6 +150,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
   private previewLoading = false;
   private previewError = '';
   private activeId: string | null = null;
+  private activeStatsBaseline = emptyStats();
   private activePhase: 'scanning' | 'cleaning' | null = null;
   private activeStart: Promise<string> | null = null;
   private addSourcesQueue: Promise<void> = Promise.resolve();
@@ -190,6 +221,9 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
         itemsRead: 0,
         itemsTotal: source.entryCount,
         itemsTotalKnown: source.entryCountKnown,
+        bytesRead: 0,
+        progressPercent: 0,
+        progressStep: '',
         currentPath: '',
       });
     }
@@ -276,6 +310,9 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
         ...file,
         status: 'waiting',
         itemsRead: 0,
+        bytesRead: 0,
+        progressPercent: 0,
+        progressStep: '',
         currentPath: '',
         preparingPreview: false,
         error: undefined,
@@ -298,6 +335,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     if (!file) return;
 
     this.activeId = file.id;
+    this.activeStatsBaseline = { ...this.stats };
     this.activePhase = 'scanning';
     this.hasStartedIndexing = true;
     this.files = this.files.map((item) =>
@@ -320,14 +358,35 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
         ? {
           ...file,
           itemsRead: progress.entriesSeen,
+          bytesRead: progress.bytesRead,
+          progressPercent: Math.max(
+            file.progressPercent,
+            scanProgressPercent(file, progress),
+          ),
+          progressStep: scanProgressStep(progress.stage),
           currentPath: progress.currentArchive,
           preparingPreview: progress.stage === 'preparingPreview',
         }
         : file
     );
+    if (progress.stage !== 'preparing') {
+      this.stats = {
+        photos: progress.stage === 'done'
+          ? progress.photosFound
+          : this.activeStatsBaseline.photos + progress.photosFound,
+        videos: progress.stage === 'done'
+          ? progress.videosFound
+          : this.activeStatsBaseline.videos + progress.videosFound,
+        livePhotos: progress.stage === 'done'
+          ? progress.livePhotosFound
+          : this.activeStatsBaseline.livePhotos + progress.livePhotosFound,
+        bytesRead: this.activeStatsBaseline.bytesRead + progress.bytesRead,
+      };
+    }
     if (
       progress.stage === 'preparing'
       || progress.stage === 'scanning'
+      || progress.stage === 'indexing'
       || progress.stage === 'preparingPreview'
     ) {
       this.publish();
@@ -351,7 +410,14 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     this.previewLoading = true;
     this.previewError = '';
     this.files = this.files.map((file) =>
-      file.id === id ? { ...file, preparingPreview: true } : file
+      file.id === id
+        ? {
+          ...file,
+          preparingPreview: true,
+          progressPercent: Math.max(file.progressPercent, 98),
+          progressStep: 'Preparing preview',
+        }
+        : file
     );
     this.publish();
     try {
@@ -373,6 +439,9 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
             ...item,
             status: 'indexed',
             itemsRead: progress.entriesSeen,
+            bytesRead: progress.bytesRead,
+            progressPercent: 100,
+            progressStep: '',
             currentPath: '',
             preparingPreview: false,
             error: undefined,
@@ -412,6 +481,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     }
 
     this.activePhase = 'cleaning';
+    this.stats = { ...this.activeStatsBaseline };
     this.files = this.files.map((item) =>
       item.id === id ? { ...item, status: 'failed', error: message } : item
     );
@@ -439,6 +509,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
   private finishActive(id: string) {
     if (this.activeId !== id) return;
     this.activeId = null;
+    this.activeStatsBaseline = emptyStats();
     this.activePhase = null;
     this.activeStart = null;
     this.previewLoading = false;
@@ -539,6 +610,9 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
         itemsTotal: mockedItemCount(name),
         itemsTotalKnown: !name.toLowerCase().endsWith('.tgz')
           && !name.toLowerCase().endsWith('.tar.gz'),
+        bytesRead: 0,
+        progressPercent: 0,
+        progressStep: '',
         currentPath: '',
       });
     }
@@ -580,6 +654,9 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
       ...file,
       status: 'waiting',
       itemsRead: 0,
+      bytesRead: 0,
+      progressPercent: 0,
+      progressStep: '',
       currentPath: '',
       error: undefined,
     });
@@ -653,7 +730,17 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
     if (fraction < 1) {
       this.files = this.files.map((item) =>
         item.id === file.id
-          ? { ...item, itemsRead, currentPath: samplePaths[pathIndex] }
+          ? {
+            ...item,
+            itemsRead,
+            bytesRead: Math.floor(item.sizeBytes * fraction),
+            progressPercent: Math.max(
+              item.progressPercent,
+              Math.floor(fraction * 90),
+            ),
+            progressStep: 'Reading archive',
+            currentPath: samplePaths[pathIndex],
+          }
           : item
       );
       this.publish();
@@ -664,8 +751,23 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
     this.files = this.files.map((item) =>
       item.id === file.id
         ? failed
-          ? { ...item, status: 'failed', itemsRead: 0, error: failedFileMessage }
-          : { ...item, status: 'indexed', itemsRead: item.itemsTotal, currentPath: '' }
+          ? {
+            ...item,
+            status: 'failed',
+            itemsRead: 0,
+            bytesRead: 0,
+            progressPercent: 0,
+            error: failedFileMessage,
+          }
+          : {
+            ...item,
+            status: 'indexed',
+            itemsRead: item.itemsTotal,
+            bytesRead: item.sizeBytes,
+            progressPercent: 100,
+            progressStep: '',
+            currentPath: '',
+          }
         : item
     );
     this.announcement = failed
