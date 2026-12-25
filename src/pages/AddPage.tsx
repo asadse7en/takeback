@@ -23,13 +23,12 @@ function indexedCount(files: TakeoutFile[]) {
   return files.filter((file) => file.status === 'indexed').length;
 }
 
-function footerMessage(files: TakeoutFile[]) {
+function footerMessage(files: TakeoutFile[], previewLoading: boolean) {
   const indexed = indexedCount(files);
   const failed = files.filter((file) => file.status === 'failed').length;
+  if (previewLoading || files.some((file) => file.preparingPreview)) return 'Preparing preview…';
   if (failed > 0) return `${indexed} of ${files.length} files indexed. ${failed} couldn't be read.`;
-  const allFinished = files.every((file) => file.status === 'indexed' || file.status === 'failed');
-  if (allFinished) return `${indexed} of ${files.length} files indexed.`;
-  return `${indexed} of ${files.length} files indexed. You can continue while the rest finish.`;
+  return `${indexed} of ${files.length} files indexed.`;
 }
 
 function stateLabel(file: TakeoutFile) {
@@ -41,7 +40,7 @@ function stateLabel(file: TakeoutFile) {
   if (file.status === 'indexing') return (
     <span className="add-file__status add-file__status--indexing">
       <span className="add-file__spinner" aria-hidden="true" />
-      Indexing{file.itemsTotalKnown ? ` ${progressPercent(file)}%` : ''}
+      {file.preparingPreview ? 'Preparing preview…' : `Indexing${file.itemsTotalKnown ? ` ${progressPercent(file)}%` : ''}`}
     </span>
   );
   if (file.status === 'failed') return null;
@@ -117,11 +116,15 @@ export default function AddPage() {
   const hasStartedIndexing = useAddStore((state) => state.hasStartedIndexing);
   const announcement = useAddStore((state) => state.announcement);
   const notice = useAddStore((state) => state.notice);
+  const previewLoading = useAddStore((state) => state.previewLoading);
+  const previewError = useAddStore((state) => state.previewError);
   const dragging = useAddStore((state) => state.dragging);
   const addFiles = useAddStore((state) => state.addFiles);
   const setDragging = useAddStore((state) => state.setDragging);
   const showNotice = useAddStore((state) => state.showNotice);
+  const refreshPreview = useAddStore((state) => state.refreshPreview);
   const readyCount = indexedCount(files);
+  const indexingPending = files.some((file) => file.status === 'waiting' || file.status === 'indexing');
 
   const handleDrop = useCallback((paths: string[]) => {
     addFiles(paths);
@@ -178,8 +181,14 @@ export default function AddPage() {
       subtitle="Add every zip from your Google Photos export."
       footer={
         <>
-          <span className="add-footer__message">{footerMessage(files)}</span>
-          <Button variant="accent" disabled={readyCount === 0} onClick={() => navigate('/preferences')}>Next</Button>
+          <span className="add-footer__message">{footerMessage(files, previewLoading)}</span>
+          <Button
+            variant="accent"
+            disabled={readyCount === 0 || indexingPending || previewLoading || Boolean(previewError)}
+            onClick={() => navigate('/preferences')}
+          >
+            Next
+          </Button>
         </>
       }
     >
@@ -195,6 +204,12 @@ export default function AddPage() {
           <span className="drop-zone__button">Browse</span>
         </button>
         {notice ? <p className="add-notice">{notice}</p> : null}
+        {previewError ? (
+          <>
+            <p className="form-error" role="alert">{previewError}</p>
+            <Button onClick={() => refreshPreview()}>Retry preview</Button>
+          </>
+        ) : null}
 
         <PageHeading>Added files ({files.length})</PageHeading>
         <div className={`add-file-list${files.length ? '' : ' add-file-list--empty'}`} role="list" aria-label="Added files">

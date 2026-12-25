@@ -47,6 +47,7 @@ pub struct ScanProgress {
 pub enum ScanStage {
     Preparing,
     Scanning,
+    PreparingPreview,
     Done,
     Cancelled,
     Error,

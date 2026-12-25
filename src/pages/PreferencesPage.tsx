@@ -17,6 +17,10 @@ type FolderLabel = typeof folderOptions[number];
 type PreviewGuide = 'empty' | 'vertical' | 'tee' | 'last';
 type PreviewLine = Omit<PreviewNode, 'children'> & { children: undefined; guides: PreviewGuide[] };
 
+const emptyPreview: PreviewResult = {
+  files: [], tree: [], warnings: [], requiredBytes: 0, freeBytes: 0,
+};
+
 const folderLabels: Record<Settings['albumMode'], FolderLabel> = {
   off: 'Off', move: 'Move', link: 'Link', copy: 'Copy',
 };
@@ -61,22 +65,26 @@ function toLocalLabel(mode: Settings['timeZone']) {
   return ({ local: "Photo's local time", computer: 'Computer time', utc: 'UTC' })[mode];
 }
 
+function settingsMatch(left: Settings, right: Settings) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 export default function PreferencesPage() {
   const navigate = useNavigate();
   const settings = useSettingsStore((state) => state.settings);
   const updateSettings = useSettingsStore((state) => state.updateSettings);
   const index = useAddStore((state) => state.index);
+  const preparedPreview = useAddStore((state) => state.preparedPreview);
+  const setPreparedPreview = useAddStore((state) => state.setPreparedPreview);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
   const [activeTab, setActiveTab] = useState('Folders');
-  const [preview, setPreview] = useState<PreviewResult>({
-    files: [], tree: [], warnings: [], requiredBytes: 0, freeBytes: 0,
-  });
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [error, setError] = useState('');
   const previewRequestId = useRef(0);
+  const preview = preparedPreview?.result ?? emptyPreview;
   const previewTree = useMemo(() => flattenTree(preview.tree), [preview.tree]);
   const outputName = preview.tree[0]?.name ?? 'Photo Library';
   const freeAfter = Math.max(0, preview.freeBytes - preview.requiredBytes);
@@ -86,12 +94,21 @@ export default function PreferencesPage() {
   const freeAfterPercent = 100 - requiredPercent;
 
   useEffect(() => {
-    if (!settings || !index) {
-      setPreview({ files: [], tree: [], warnings: [], requiredBytes: 0, freeBytes: 0 });
+    if (!settings) {
       setPreviewLoading(false);
       setPreviewError('');
       return;
     }
+    if (preparedPreview && settingsMatch(preparedPreview.settings, settings)) {
+      setPreviewLoading(false);
+      setPreviewError('');
+      return;
+    }
+    if (!index) {
+      setPreviewLoading(false);
+      return;
+    }
+
     const requestId = ++previewRequestId.current;
     setPreviewError('');
     setPreviewLoading(false);
@@ -99,7 +116,7 @@ export default function PreferencesPage() {
       setPreviewLoading(true);
       callCommand('get_preview', { settings }).then((result) => {
         if (previewRequestId.current === requestId) {
-          setPreview(result);
+          setPreparedPreview({ settings, result });
           setPreviewLoading(false);
         }
       }).catch((reason: unknown) => {
@@ -113,7 +130,7 @@ export default function PreferencesPage() {
       window.clearTimeout(timer);
       if (previewRequestId.current === requestId) previewRequestId.current += 1;
     };
-  }, [index, settings]);
+  }, [index, preparedPreview, setPreparedPreview, settings]);
 
   if (!settings) return null;
 

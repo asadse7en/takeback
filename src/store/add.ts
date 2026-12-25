@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import {
   takeoutIndexingService,
   type IndexStats,
+  type PreparedPreview,
   type TakeoutFile,
 } from '@/services/addIndexing';
 import type { TakeoutIndexSnapshot } from '@/lib/api';
@@ -10,6 +11,9 @@ type AddStore = {
   files: TakeoutFile[];
   stats: IndexStats;
   index: TakeoutIndexSnapshot | null;
+  preparedPreview: PreparedPreview | null;
+  previewLoading: boolean;
+  previewError: string;
   hasStartedIndexing: boolean;
   announcement: string;
   notice: string;
@@ -18,6 +22,8 @@ type AddStore = {
   showNotice: (message: string) => void;
   removeFile: (id: string) => void;
   retryFile: (id: string) => void;
+  refreshPreview: () => void;
+  setPreparedPreview: (preview: PreparedPreview) => void;
   setDragging: (dragging: boolean) => void;
 };
 
@@ -37,6 +43,9 @@ const useAddStore = create<AddStore>((set) => {
     files: [],
     stats: { photos: 0, videos: 0, livePhotos: 0, bytesRead: 0 },
     index: null,
+    preparedPreview: null,
+    previewLoading: false,
+    previewError: '',
     hasStartedIndexing: false,
     announcement: '',
     notice: '',
@@ -86,6 +95,10 @@ const useAddStore = create<AddStore>((set) => {
         showTransientNotice(`Could not retry source: ${error instanceof Error ? error.message : String(error)}`);
       });
     },
+    refreshPreview: () => {
+      void takeoutIndexingService.refreshPreview();
+    },
+    setPreparedPreview: (preview) => takeoutIndexingService.setPreparedPreview(preview),
     setDragging: (dragging) =>
       set((state) => state.dragging === dragging ? state : { dragging }),
   };
@@ -96,6 +109,9 @@ takeoutIndexingService.subscribe((snapshot) => {
     files: snapshot.files,
     stats: snapshot.stats,
     index: snapshot.index,
+    preparedPreview: snapshot.preparedPreview,
+    previewLoading: snapshot.previewLoading,
+    previewError: snapshot.previewError,
     hasStartedIndexing: snapshot.hasStartedIndexing,
     announcement: snapshot.announcement,
   });

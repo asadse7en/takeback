@@ -1,5 +1,9 @@
 import { Channel } from '@tauri-apps/api/core';
-import { callCommand, type ScanProgress, type TakeoutIndexSnapshot } from '@/lib/api';
+import {
+  callCommand, type PreviewResult, type ScanProgress, type TakeoutIndexSnapshot,
+} from '@/lib/api';
+import { useSettingsStore } from '@/store/settings';
+import type { Settings } from '@/types/app';
 
 declare global {
   interface ImportMetaEnv {
@@ -20,7 +24,13 @@ export type TakeoutFile = {
   itemsTotal: number;
   itemsTotalKnown: boolean;
   currentPath: string;
+  preparingPreview?: boolean;
   error?: string;
+};
+
+export type PreparedPreview = {
+  settings: Settings;
+  result: PreviewResult;
 };
 
 export type IndexStats = {
@@ -34,6 +44,9 @@ export type IndexingSnapshot = {
   files: TakeoutFile[];
   stats: IndexStats;
   index: TakeoutIndexSnapshot | null;
+  preparedPreview: PreparedPreview | null;
+  previewLoading: boolean;
+  previewError: string;
   hasStartedIndexing: boolean;
   announcement: string;
 };
@@ -47,6 +60,8 @@ export interface TakeoutIndexingService {
   addFiles(paths: string[]): Promise<AddFilesResult>;
   removeFile(id: string): Promise<void>;
   retryFile(id: string): Promise<void>;
+  refreshPreview(): Promise<void>;
+  setPreparedPreview(preview: PreparedPreview): void;
   subscribe(listener: (snapshot: IndexingSnapshot) => void): () => void;
 }
 
@@ -85,11 +100,25 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function currentSettings() {
+  const store = useSettingsStore.getState();
+  if (store.settings) return store.settings;
+
+  const settings = await callCommand('load_settings', {});
+  const latestSettings = useSettingsStore.getState().settings;
+  if (latestSettings) return latestSettings;
+  useSettingsStore.getState().replaceSettings(settings);
+  return settings;
+}
+
 export class TauriTakeoutIndexingService implements TakeoutIndexingService {
   private files: TakeoutFile[] = [];
   private listeners = new Set<(snapshot: IndexingSnapshot) => void>();
   private stats = emptyStats();
   private index: TakeoutIndexSnapshot | null = null;
+  private preparedPreview: PreparedPreview | null = null;
+  private previewLoading = false;
+  private previewError = '';
   private activeId: string | null = null;
   private activePhase: 'scanning' | 'cleaning' | null = null;
   private activeStart: Promise<string> | null = null;
@@ -198,14 +227,41 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     }
 
     const result = await callCommand('remove_source', { sourceId: file.id });
+    this.pathKeysById.delete(id);
+    this.files = this.files.filter((item) => item.id !== id);
     if (result.files.length === 0) {
       this.index = null;
       this.stats = emptyStats();
-    } else if (this.index) {
-      this.index = await callCommand('get_takeout_index', {});
+      this.preparedPreview = null;
+      this.previewLoading = false;
+      this.previewError = '';
+      this.publish();
+      return;
     }
-    this.pathKeysById.delete(id);
-    this.files = this.files.filter((item) => item.id !== id);
+    await this.refreshPreview();
+  }
+
+  async refreshPreview() {
+    this.previewLoading = true;
+    this.previewError = '';
+    this.publish();
+    try {
+      const index = await callCommand('get_takeout_index', {});
+      this.updateIndex(index);
+      this.publish();
+      this.preparedPreview = await this.buildPreview();
+    } catch (reason) {
+      this.previewError = `Could not refresh the preview: ${errorMessage(reason)}`;
+    } finally {
+      this.previewLoading = false;
+      this.publish();
+    }
+  }
+
+  setPreparedPreview(preview: PreparedPreview) {
+    this.preparedPreview = preview;
+    this.previewLoading = false;
+    this.previewError = '';
     this.publish();
   }
 
@@ -216,8 +272,16 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     this.announcement = '';
     this.files = [
       ...this.files.filter((item) => item.id !== id),
-      { ...file, status: 'waiting', itemsRead: 0, currentPath: '', error: undefined },
+      {
+        ...file,
+        status: 'waiting',
+        itemsRead: 0,
+        currentPath: '',
+        preparingPreview: false,
+        error: undefined,
+      },
     ];
+    this.previewError = '';
     this.startNext();
     this.publish();
   }
@@ -237,7 +301,9 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     this.activePhase = 'scanning';
     this.hasStartedIndexing = true;
     this.files = this.files.map((item) =>
-      item.id === file.id ? { ...item, status: 'indexing', error: undefined } : item
+      item.id === file.id
+        ? { ...item, status: 'indexing', preparingPreview: false, error: undefined }
+        : item
     );
 
     const channel = new Channel<ScanProgress>((progress) => this.onProgress(file.id, progress));
@@ -251,10 +317,19 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     if (this.activeId !== id) return;
     this.files = this.files.map((file) =>
       file.id === id
-        ? { ...file, itemsRead: progress.entriesSeen, currentPath: progress.currentArchive }
+        ? {
+          ...file,
+          itemsRead: progress.entriesSeen,
+          currentPath: progress.currentArchive,
+          preparingPreview: progress.stage === 'preparingPreview',
+        }
         : file
     );
-    if (progress.stage === 'preparing' || progress.stage === 'scanning') {
+    if (
+      progress.stage === 'preparing'
+      || progress.stage === 'scanning'
+      || progress.stage === 'preparingPreview'
+    ) {
       this.publish();
       return;
     }
@@ -273,33 +348,59 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
   }
 
   private async loadIndex(id: string, progress: ScanProgress) {
+    this.previewLoading = true;
+    this.previewError = '';
+    this.files = this.files.map((file) =>
+      file.id === id ? { ...file, preparingPreview: true } : file
+    );
+    this.publish();
     try {
       const index = await callCommand('get_takeout_index', {});
       if (this.activeId !== id) return;
-      this.index = index;
+      const preparedPreview = await this.buildPreview();
+      if (this.activeId !== id) return;
+      this.updateIndex(index);
+      this.preparedPreview = preparedPreview;
       console.error('[Takeback] Index loaded', {
         entries: index.entries.length,
         albums: index.albums.length,
         totalBytes: index.totalBytes,
       });
-      this.stats = {
-        photos: index.counts.photos,
-        videos: index.counts.videos,
-        livePhotos: index.counts.live,
-        bytesRead: index.totalBytes,
-      };
       const file = this.files.find((item) => item.id === id);
       this.files = this.files.map((item) =>
         item.id === id
-          ? { ...item, status: 'indexed', itemsRead: progress.entriesSeen, currentPath: '', error: undefined }
+          ? {
+            ...item,
+            status: 'indexed',
+            itemsRead: progress.entriesSeen,
+            currentPath: '',
+            preparingPreview: false,
+            error: undefined,
+          }
           : item
       );
       if (file) this.announcement = `Indexed: ${file.name}`;
       this.publish();
       this.finishActive(id);
     } catch (reason) {
-      this.failActive(id, `Scan finished but its index could not be loaded: ${errorMessage(reason)}`);
+      this.failActive(id, `Could not prepare the preview: ${errorMessage(reason)}`);
     }
+  }
+
+  private async buildPreview(): Promise<PreparedPreview> {
+    const settings = await currentSettings();
+    const result = await callCommand('get_preview', { settings });
+    return { settings, result };
+  }
+
+  private updateIndex(index: TakeoutIndexSnapshot) {
+    this.index = index;
+    this.stats = {
+      photos: index.counts.photos,
+      videos: index.counts.videos,
+      livePhotos: index.counts.live,
+      bytesRead: index.totalBytes,
+    };
   }
 
   private failActive(id: string, message: string) {
@@ -325,6 +426,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
             ? { ...item, error: `${item.error || message} ${cleanupMessage}` }
             : item
         );
+        this.publish();
       })
       .then(() => {
         if (this.removeAfterCleanup.delete(id)) {
@@ -339,6 +441,7 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
     this.activeId = null;
     this.activePhase = null;
     this.activeStart = null;
+    this.previewLoading = false;
     this.startNext();
     this.publish();
   }
@@ -348,6 +451,9 @@ export class TauriTakeoutIndexingService implements TakeoutIndexingService {
       files: [...this.files],
       stats: this.stats,
       index: this.index,
+      preparedPreview: this.preparedPreview,
+      previewLoading: this.previewLoading,
+      previewError: this.previewError,
       hasStartedIndexing: this.hasStartedIndexing,
       announcement: this.announcement,
     };
@@ -406,6 +512,9 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
   private hasStartedIndexing = false;
   private announcement = '';
   private index: TakeoutIndexSnapshot | null = null;
+  private preparedPreview: PreparedPreview | null = null;
+  private previewLoading = false;
+  private previewError = '';
 
   async addFiles(paths: string[]): Promise<AddFilesResult> {
     let duplicates = 0;
@@ -445,7 +554,19 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
       this.activeId = null;
     }
     this.files = this.files.filter((file) => file.id !== id);
+    if (this.files.length === 0) this.preparedPreview = null;
     this.startNext();
+    this.publish();
+  }
+
+  async refreshPreview() {
+    this.previewError = '';
+    this.publish();
+  }
+
+  setPreparedPreview(preview: PreparedPreview) {
+    this.preparedPreview = preview;
+    this.previewError = '';
     this.publish();
   }
 
@@ -477,6 +598,9 @@ class MockTakeoutIndexingService implements TakeoutIndexingService {
       files: [...this.files],
       stats: this.calculateStats(),
       index: this.index,
+      preparedPreview: this.preparedPreview,
+      previewLoading: this.previewLoading,
+      previewError: this.previewError,
       hasStartedIndexing: this.hasStartedIndexing,
       announcement: this.announcement,
     };
