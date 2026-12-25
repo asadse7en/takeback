@@ -1181,7 +1181,7 @@ fn normalized_path_key(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
-fn sanitize_file_part(part: &str) -> String {
+pub(crate) fn sanitize_file_part(part: &str) -> String {
     let mut cleaned: String = part
         .chars()
         .filter(|character| !character.is_control())

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Archive, CalendarDays, Check, Copy, FileText, Folder, FolderOpen,
+  Archive, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen,
   Grid2X2, Heart, Image, MapPin, Pencil, Settings2, Star, X,
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -15,7 +15,9 @@ import type { Settings } from '@/types/app';
 const folderOptions = ['Off', 'Move', 'Link', 'Copy'] as const;
 type FolderLabel = typeof folderOptions[number];
 type PreviewGuide = 'empty' | 'vertical' | 'tee' | 'last';
-type PreviewLine = Omit<PreviewNode, 'children'> & { children: undefined; guides: PreviewGuide[] };
+type PreviewLine =
+  | (Omit<PreviewNode, 'children'> & { kind: 'node'; key: string; guides: PreviewGuide[]; expanded: boolean })
+  | { kind: 'more'; count: number; key: string; guides: PreviewGuide[] };
 
 const emptyPreview: PreviewResult = {
   files: [], tree: [], warnings: [], requiredBytes: 0, freeBytes: 0,
@@ -28,33 +30,53 @@ const folderModes: Record<FolderLabel, Settings['albumMode']> = {
   Off: 'off', Move: 'move', Link: 'link', Copy: 'copy',
 };
 
-function flattenTree(nodes: PreviewNode[]): PreviewLine[] {
-  const compact = (node: PreviewNode): PreviewNode => {
-    let name = node.name;
-    let current = node;
-    while (current.folder && current.children.length === 1 && current.children[0].folder) {
-      current = current.children[0];
-      name = `${name} › ${current.name}`;
+function albumFolderKeys(nodes: PreviewNode[]): Set<string> {
+  const keys = new Set<string>();
+  const visit = (items: PreviewNode[], parentKey: string) => {
+    for (const node of items) {
+      const key = `${parentKey}/${node.name}`;
+      if (node.albumFolder && node.fileCount <= 10) keys.add(key);
+      visit(node.children, key);
     }
-    return { ...current, name };
   };
-  const flatten = (items: PreviewNode[], depth: number, ancestorsContinue: boolean[]): PreviewLine[] => {
-    const sorted = [...items].sort((a, b) => Number(b.folder) - Number(a.folder) || a.name.localeCompare(b.name));
-    return sorted.flatMap((rawNode, index): PreviewLine[] => {
-      const isLast = index === sorted.length - 1;
-      const node = compact(rawNode);
+  visit(nodes, '');
+  return keys;
+}
+
+function flattenTree(nodes: PreviewNode[], expandedAlbums: Set<string>): PreviewLine[] {
+  const lines: PreviewLine[] = [];
+  const visit = (
+    items: PreviewNode[],
+    depth: number,
+    ancestorsContinue: boolean[],
+    parentKey: string,
+    moreFiles: number,
+  ) => {
+    const rowCount = items.length + (moreFiles > 0 ? 1 : 0);
+    items.forEach((node, index) => {
+      const key = `${parentKey}/${node.name}`;
+      const isLast = index === rowCount - 1;
       const guides: PreviewGuide[] = [
         ...ancestorsContinue.map((continues): PreviewGuide => continues ? 'vertical' : 'empty'),
       ];
       if (depth > 0) guides.push(isLast ? 'last' : 'tee');
-      const childAncestors = depth === 0 ? ancestorsContinue : [...ancestorsContinue, !isLast];
-      return [
-        { name: node.name, folder: node.folder, tag: node.tag, children: undefined, guides },
-        ...flatten(node.children, depth + 1, childAncestors),
-      ];
+      const expanded = node.albumFolder && expandedAlbums.has(key);
+      lines.push({ ...node, kind: 'node', key, guides, expanded });
+      if (node.folder && (!node.albumFolder || expanded)) {
+        const childAncestors = depth === 0 ? ancestorsContinue : [...ancestorsContinue, !isLast];
+        visit(node.children, depth + 1, childAncestors, key, node.moreFiles);
+      }
     });
+    if (moreFiles > 0) {
+      const guides: PreviewGuide[] = [
+        ...ancestorsContinue.map((continues): PreviewGuide => continues ? 'vertical' : 'empty'),
+      ];
+      if (depth > 0) guides.push('last');
+      lines.push({ kind: 'more', count: moreFiles, key: `${parentKey}/more`, guides });
+    }
   };
-  return flatten(nodes, 0, []);
+  visit(nodes, 0, [], '', 0);
+  return lines;
 }
 
 function folderSize(bytes: number) {
@@ -82,16 +104,26 @@ export default function PreferencesPage() {
   const [activeTab, setActiveTab] = useState('Folders');
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
+  const [expandedAlbumFolders, setExpandedAlbumFolders] = useState<Set<string>>(
+    () => albumFolderKeys(preparedPreview?.result.tree ?? []),
+  );
   const [error, setError] = useState('');
   const previewRequestId = useRef(0);
   const preview = preparedPreview?.result ?? emptyPreview;
-  const previewTree = useMemo(() => flattenTree(preview.tree), [preview.tree]);
+  const previewTree = useMemo(
+    () => flattenTree(preview.tree, expandedAlbumFolders),
+    [expandedAlbumFolders, preview.tree],
+  );
   const outputName = preview.tree[0]?.name ?? 'Photo Library';
   const freeAfter = Math.max(0, preview.freeBytes - preview.requiredBytes);
   const requiredPercent = preview.freeBytes > 0
     ? Math.min(100, (preview.requiredBytes / preview.freeBytes) * 100)
     : preview.requiredBytes > 0 ? 100 : 0;
   const freeAfterPercent = 100 - requiredPercent;
+
+  useEffect(() => {
+    setExpandedAlbumFolders(albumFolderKeys(preview.tree));
+  }, [preview.tree]);
 
   useEffect(() => {
     if (!settings) {
@@ -239,15 +271,47 @@ export default function PreferencesPage() {
             <strong>Output preview</strong>
             <div className="preview-tree" tabIndex={0} aria-label="Output preview, scrollable">
               {previewLoading ? <p className="empty-state">Building preview…</p> : null}
-              {previewTree.map((item, index) => (
-                <div className="tree-line" key={`${item.name}-${index}`}>
+              {previewTree.map((item) => item.kind === 'more' ? (
+                <div className="tree-line tree-more" key={item.key}>
                   <span className="tree-guides" aria-hidden="true">
                     {item.guides.map((guide, guideIndex) => (
                       <span className={`tree-guide tree-guide--${guide}`} key={guideIndex} />
                     ))}
                   </span>
-                  {item.folder ? <Folder size={16} aria-hidden="true" /> : <span className="tree-file-icon" />}
-                  <span className={item.folder ? 'tree-folder' : 'tree-file'}>{item.name}</span>
+                  +{item.count.toLocaleString()} more
+                </div>
+              ) : (
+                <div className="tree-line" key={item.key}>
+                  <span className="tree-guides" aria-hidden="true">
+                    {item.guides.map((guide, guideIndex) => (
+                      <span className={`tree-guide tree-guide--${guide}`} key={guideIndex} />
+                    ))}
+                  </span>
+                  {item.albumFolder ? (
+                    <button
+                      type="button"
+                      className="tree-album-toggle"
+                      aria-expanded={item.expanded}
+                      onClick={() => setExpandedAlbumFolders((current) => {
+                        const next = new Set(current);
+                        if (item.expanded) next.delete(item.key);
+                        else next.add(item.key);
+                        return next;
+                      })}
+                    >
+                      {item.expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                      <Folder size={16} aria-hidden="true" />
+                      <span className="tree-folder">{item.name}</span>
+                    </button>
+                  ) : (
+                    <>
+                      {item.folder ? <Folder size={16} aria-hidden="true" /> : <span className="tree-file-icon" />}
+                      <span className={item.folder ? 'tree-folder' : 'tree-file'}>{item.name}</span>
+                    </>
+                  )}
+                  {item.folder ? (
+                    <span className="tree-count">{item.fileCount.toLocaleString()} {item.fileCount === 1 ? 'file' : 'files'}</span>
+                  ) : null}
                   {item.tag ? <span className="tag">{item.tag}</span> : null}
                 </div>
               ))}

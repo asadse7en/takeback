@@ -341,7 +341,7 @@ pub async fn get_preview(
             return Ok(cached);
         }
 
-        let (index_version, entries, sample_sources, prefix_hashes) = {
+        let (index_version, entries, prefix_hashes) = {
             let read_started = Instant::now();
             let mut state = index_state.lock().map_err(|error| {
                 AppError::Other(format!("Preview index is unavailable: {error}"))
@@ -352,12 +352,6 @@ pub async fn get_preview(
                     ..PreviewResult::default()
                 });
             };
-            let sample_sources = index
-                .preview_entries(8)
-                .map_err(AppError::Other)?
-                .into_iter()
-                .map(|entry| format!("{}::{}", entry.archive_path, entry.path))
-                .collect::<HashSet<_>>();
             let mut entries = index.processing_entries().map_err(AppError::Other)?;
             let prefix_hashes = index.prefix_hashes().map_err(AppError::Other)?;
             let read_elapsed = read_started.elapsed();
@@ -370,7 +364,7 @@ pub async fn get_preview(
             );
             eprintln!("Takeback: preview reading entries took {read_elapsed:?}.");
             duration_result.map_err(AppError::Other)?;
-            (state.index_version, entries, sample_sources, prefix_hashes)
+            (state.index_version, entries, prefix_hashes)
         };
         let items_started = Instant::now();
         let items_result = items_from_entries(entries, settings.time_zone, &prefix_hashes);
@@ -381,9 +375,9 @@ pub async fn get_preview(
         let items = items_result.map_err(AppError::Other)?;
 
         let planning_started = Instant::now();
+        let planner_settings =
+            PlannerSettings::from_preferences(&settings, Some(output_root.as_path()));
         let planning_result = (|| {
-            let planner_settings =
-                PlannerSettings::from_preferences(&settings, Some(output_root.as_path()));
             let manifest_path = app_config_file(&app, "run-manifest.sqlite")?;
             let manifest =
                 RunManifest::open(&manifest_path, &output_root).map_err(AppError::Other)?;
@@ -394,16 +388,20 @@ pub async fn get_preview(
             planning_started.elapsed()
         );
         let placements = planning_result?;
-        let sample_placements = placements
-            .iter()
-            .filter(|placement| sample_sources.contains(&placement.src))
-            .cloned()
-            .collect::<Vec<_>>();
-        let files = sample_placements
+        let album_names = if planner_settings.album_mode == crate::planner::AlbumMode::Off {
+            HashSet::new()
+        } else {
+            items
+                .iter()
+                .flat_map(|item| item.album.iter().chain(item.additional_albums.iter()))
+                .map(|album| planner::sanitize_file_part(album).to_lowercase())
+                .collect()
+        };
+        let files = placements
             .iter()
             .map(|placement| placement.dest.clone())
             .collect();
-        let tree = organize::tree_from_placements(&output_root, &sample_placements);
+        let tree = organize::tree_from_placements(&output_root, &placements, &album_names);
         let required_bytes = crate::pipeline::estimate_required_bytes(&placements, &items)
             .map_err(AppError::Other)?;
         let free_bytes = crate::platform::disk_free_bytes(&output_root).map_err(AppError::Other)?;

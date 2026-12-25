@@ -957,6 +957,35 @@
   font-weight: 600;
 }
 
+.tree-album-toggle {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tree-album-toggle:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--tb-color-accent);
+  outline-offset: 2px;
+}
+
+.tree-count,
+.tree-more {
+  color: var(--tb-color-muted);
+  font-size: 12px;
+}
+
+.tree-more {
+  height: 26px;
+}
+
 .tree-file {
   font-size: 14px;
 }

@@ -81,6 +81,9 @@ export type PreviewNode = {
   name: string;
   folder: boolean;
   tag: string | null;
+  fileCount: number;
+  moreFiles: number;
+  albumFolder: boolean;
   children: PreviewNode[];
 };
 
